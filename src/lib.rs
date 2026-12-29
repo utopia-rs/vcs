@@ -1,11 +1,11 @@
 //! Version control system adapters: GitHub, GitLab, Gitea, Forgejo, Gogs,
-//! Bitbucket and Origin behind one contract.
+//! Bitbucket, Origin and Entire behind one contract.
 //!
 //! An adapter ([`Adapter`], [`Git`]) reads and writes a provider's
 //! repositories, branches, tags, files, commits, pull requests, comments,
-//! commit statuses and check runs over its REST API, parses its webhook
-//! deliveries into events and validates their signatures, and builds the
-//! shallow, sparse clone command a build checks a version out with.
+//! commit statuses and check runs over its REST API and pure-Rust Git Smart
+//! HTTP ([`smart_http`]), and parses its webhook deliveries into events and
+//! validates their signatures.
 //! Providers that authenticate apps (GitHub, Origin) exchange a signed app
 //! JWT for an installation token, cached in a [`utopia_cache::Cache`].
 //!
@@ -54,6 +54,8 @@
 //! | `Utopia\VCS\Adapter\Git\Gitea`, `Forgejo`, `Gogs` | [`Gitea`] with its [`Flavor`] ([`Gitea::new`], [`Gitea::forgejo`], [`Gitea::gogs`]) |
 //! | `Utopia\VCS\Adapter\Git\Bitbucket` | [`Bitbucket`] |
 //! | `Utopia\VCS\Adapter\Git\Origin` | [`Origin`] (`batchUpsertCheckRuns` takes [`BatchCheckRun`]s) |
+//! | `Utopia\VCS\Adapter\Git\Entire` | [`Entire`] (`getWebhookClaims` is [`Entire::webhook_claims`], `getSigningKeys` [`Entire::signing_keys`]) |
+//! | `Git::supportsRepositoryCloneUrl` | [`Git::supports_repository_clone_url`] |
 //! | `Utopia\VCS\Exception\FileNotFound`, `OwnerNotFound`, `RepositoryNotFound` | [`Error::FileNotFound`], [`Error::OwnerNotFound`], [`Error::RepositoryNotFound`] |
 //! | the protected `$endpoint`, `$webEndpoint`, `$gitEndpoint`, `$bitbucketUrl` a subclass sets | [`GitHub::with_endpoint`], [`Origin::with_endpoint`], [`Origin::with_web_endpoint`], [`Origin::with_git_endpoint`], [`Bitbucket::with_web_url`] |
 
@@ -66,6 +68,7 @@ pub struct GettingStarted;
 
 mod adapter;
 mod bitbucket;
+mod entire;
 mod error;
 mod git;
 mod gitea;
@@ -74,23 +77,43 @@ mod gitlab;
 mod jwt;
 mod origin;
 mod php;
+pub mod smart_http;
 mod time;
 mod transport;
 mod webhook;
 
 pub use adapter::{Adapter, CheckRun, Git, VcsType, WebhookId, WebhookScope, clone_type};
 pub use bitbucket::Bitbucket;
+pub use entire::Entire;
 pub use error::{Error, Message, Result};
-pub use git::clone_command;
 pub use gitea::{Flavor, Gitea};
-pub use github::GitHub;
+pub use github::{AccessToken, GitHub};
 pub use gitlab::GitLab;
 pub use origin::{BatchCheckRun, Origin};
 pub use php_std::Value;
 
+/// Bitbucket's event key of a comment created on a pull request.
+pub use bitbucket::EVENT_PULL_REQUEST_COMMENT as BITBUCKET_EVENT_PULL_REQUEST_COMMENT;
 /// GitHub's app JWT lifetime in seconds.
 pub use github::APP_JWT_EXPIRY as GITHUB_APP_JWT_EXPIRY;
+/// GitHub's event type of repositories joining or leaving an installation.
+pub use github::EVENT_INSTALLATION_REPOSITORIES as GITHUB_EVENT_INSTALLATION_REPOSITORIES;
+/// GitHub's event type of a comment on a pull request's conversation.
+pub use github::EVENT_ISSUE_COMMENT as GITHUB_EVENT_ISSUE_COMMENT;
+/// GitHub's event type of a comment in a pull request review thread.
+pub use github::EVENT_PULL_REQUEST_REVIEW_COMMENT as GITHUB_EVENT_PULL_REQUEST_REVIEW_COMMENT;
 /// Origin's app JWT lifetime in seconds.
 pub use origin::APP_JWT_EXPIRY as ORIGIN_APP_JWT_EXPIRY;
+/// Origin's event type of a comment created on a pull request.
+pub use origin::EVENT_PULL_REQUEST_COMMENT as ORIGIN_EVENT_PULL_REQUEST_COMMENT;
 /// Origin's push event type.
 pub use origin::EVENT_PUSH as ORIGIN_EVENT_PUSH;
+
+/// Entire's constants: forges, event types, cores, permissions, JWT and
+/// token lifetimes.
+pub mod entire_constants {
+    pub use crate::entire::{
+        CORES, EVENT_INSTALLATION, EVENT_REF_CREATED, EVENT_REF_DELETED, EVENT_REF_UPDATED, FORGE_ENTIRE, FORGE_GITHUB,
+        PERMISSIONS, PLUGIN_JWT_EXPIRY, PLUGIN_JWT_SKEW, TOKEN_CACHE_TTL,
+    };
+}

@@ -2,7 +2,6 @@
 
 use async_trait::async_trait;
 use php_std::{Array, Value};
-use utopia_console::Command;
 
 use crate::error::{Error, Result};
 use crate::webhook;
@@ -50,11 +49,9 @@ impl WebhookScope {
     }
 }
 
-/// How a clone command checks out its version.
+/// How a clone checks out its version.
 ///
-/// PHP: `Adapter::CLONE_TYPE_BRANCH`, `CLONE_TYPE_TAG`, `CLONE_TYPE_COMMIT`;
-/// [`Adapter::clone_command`] takes the names as strings, so an unknown one
-/// fails as in PHP.
+/// PHP: `Adapter::CLONE_TYPE_BRANCH`, `CLONE_TYPE_TAG`, `CLONE_TYPE_COMMIT`.
 pub mod clone_type {
     /// A branch (created locally when the remote has none of that name).
     pub const BRANCH: &str = "branch";
@@ -134,6 +131,17 @@ pub trait Adapter: Send + Sync {
     ///
     /// PHP: `getName()`.
     fn name(&self) -> &str;
+
+    /// Accepts self-signed TLS certificates, for self-hosted providers on a
+    /// private CA. Off by default: provider API calls verify certificates.
+    ///
+    /// PHP: `setSelfSigned()`.
+    fn set_self_signed(&mut self, self_signed: bool);
+
+    /// Whether self-signed TLS certificates are accepted.
+    ///
+    /// PHP: `isSelfSigned()`.
+    fn is_self_signed(&self) -> bool;
 
     /// The version control system.
     ///
@@ -231,20 +239,6 @@ pub trait Adapter: Send + Sync {
         comment: &str,
     ) -> Result<String>;
 
-    /// A shallow, sparse clone of one version (a [`clone_type`]) into
-    /// `directory`, checking out only `root_directory`.
-    ///
-    /// PHP: `generateCloneCommand()`.
-    fn clone_command(
-        &self,
-        owner: &str,
-        repository_name: &str,
-        version: &str,
-        version_type: &str,
-        directory: &str,
-        root_directory: &str,
-    ) -> Result<Command>;
-
     /// Whether `signature` is the provider's signature of `payload` with
     /// `signature_key`. The default is an unprefixed hex HMAC-SHA256.
     ///
@@ -320,7 +314,7 @@ pub trait Adapter: Send + Sync {
     /// Sets a commit status (`error`, `failure`, `pending`, `success`).
     ///
     /// PHP: `updateCommitStatus($repositoryName, $SHA, $owner, ...)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the arguments of the PHP method")]
     async fn update_commit_status(
         &self,
         repository_name: &str,
@@ -331,6 +325,69 @@ pub trait Adapter: Send + Sync {
         target_url: &str,
         context: &str,
     ) -> Result<()>;
+
+    /// Reports a build check on a commit; `state` is `queued`, `pending`,
+    /// `success`, `failure`, `error`, `cancelled`, `neutral` (nothing was
+    /// built, such as a skipped push) or `action_required` (waiting on
+    /// someone, such as a contributor to authorize). A provider with plain
+    /// commit statuses carries the title as the status description and drops
+    /// the summary (`queued` and `action_required` are `pending` there,
+    /// `neutral` is `success`), and the suite joins the
+    /// name as `Site (Project)`; one with check runs overrides this to carry
+    /// the summary and a conclusion, and files the run under its suite. The
+    /// key and suite key identify the check and its suite where their names
+    /// can repeat; empty, they default to the names.
+    ///
+    /// PHP: `updateCheck()`.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of the PHP method")]
+    async fn update_check(
+        &self,
+        owner: &str,
+        repository_name: &str,
+        sha: &str,
+        state: &str,
+        name: &str,
+        title: &str,
+        summary: &str,
+        details_url: &str,
+        suite: &str,
+        key: &str,
+        suite_key: &str,
+    ) -> Result<()> {
+        let _ = (summary, key, suite_key);
+        let context = if suite.is_empty() { name.to_owned() } else { format!("{name} ({suite})") };
+        self.update_commit_status(repository_name, sha, owner, check_status_state(state), title, details_url, &context)
+            .await
+    }
+
+    /// Reports a deployed resource on a commit: where it runs and where its
+    /// build logs are, kept as one entry per key on each commit. `state` is
+    /// `queued`, `pending`, `success`, `failure`, `error`, `cancelled` or
+    /// `inactive` (the resource no longer exists); `environment` is
+    /// `preview` or `production`; the group gathers resources, such as those
+    /// of one project. A provider without deployments ignores the report.
+    ///
+    /// PHP: `updateDeployment()` (`$environment` defaults to `preview`).
+    #[expect(clippy::too_many_arguments, reason = "the arguments of the PHP method")]
+    async fn update_deployment(
+        &self,
+        owner: &str,
+        repository_name: &str,
+        sha: &str,
+        key: &str,
+        name: &str,
+        state: &str,
+        environment: &str,
+        url: &str,
+        logs_url: &str,
+        kind: &str,
+        group_key: &str,
+        group_name: &str,
+    ) -> Result<()> {
+        let _ =
+            (owner, repository_name, sha, key, name, state, environment, url, logs_url, kind, group_key, group_name);
+        Ok(())
+    }
 
     /// Creates a check run on a commit.
     ///
@@ -476,7 +533,18 @@ pub trait Git: Adapter {
         body: &str,
     ) -> Result<Value>;
 
-    /// Registers a webhook (PHP's default events: `push`, `pull_request`).
+    /// The events [`Git::create_webhook`] registers when the caller names
+    /// none: `push` and `pull_request`, plus the provider's pull request
+    /// comments where it reviews them (`comment` on Bitbucket and GitLab,
+    /// `pull_request_comment` on Gitea and its forks).
+    ///
+    /// PHP: the default of `createWebhook()`'s `$events`.
+    fn default_webhook_events(&self) -> &'static [&'static str] {
+        &["push", "pull_request"]
+    }
+
+    /// Registers a webhook for `events` ([`Git::default_webhook_events`]
+    /// when the caller has none of its own).
     ///
     /// PHP: `createWebhook()`.
     async fn create_webhook(
@@ -525,9 +593,18 @@ pub trait Git: Adapter {
     /// [`Git::repository_clone_headers`]).
     ///
     /// PHP: `getRepositoryCloneUrl()`.
-    fn repository_clone_url(&self, owner: &str, repository_name: &str) -> Result<String> {
+    async fn repository_clone_url(&self, owner: &str, repository_name: &str) -> Result<String> {
         let _ = (owner, repository_name);
         Err(Error::exception(format!("getRepositoryCloneUrl() is not supported by {}", self.name()), 0))
+    }
+
+    /// Whether any git client can fetch [`Git::repository_clone_url`] with
+    /// [`Git::repository_clone_headers`]: false when fetching uses a custom
+    /// URL scheme (such as Entire's `entire://`).
+    ///
+    /// PHP: `supportsRepositoryCloneUrl()`.
+    fn supports_repository_clone_url(&self) -> bool {
+        true
     }
 
     /// Headers authenticating a fetch of the clone URL.
@@ -577,4 +654,25 @@ pub trait Git: Adapter {
 /// support: `<method>() is not supported by <name>`.
 pub(crate) fn unsupported(method: &str, name: &str) -> Error {
     Error::exception(format!("{method}() is not supported by {name}"), 0)
+}
+
+/// The commit status [`Adapter::update_check`] reports for a check state on a
+/// provider without check runs: `queued` and `action_required` wait as
+/// `pending`, `neutral` passes as `success`.
+pub(crate) fn check_status_state(state: &str) -> &str {
+    match state {
+        "queued" | "action_required" => "pending",
+        "neutral" => "success",
+        other => other,
+    }
+}
+
+/// A commit status's state for a check state: a commit status knows no
+/// queue or cancellation.
+pub(crate) fn commit_status_state(state: &str) -> &str {
+    match state {
+        "queued" | "in_progress" => "pending",
+        "cancelled" => "error",
+        other => other,
+    }
 }

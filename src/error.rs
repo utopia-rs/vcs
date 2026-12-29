@@ -103,16 +103,17 @@ pub enum Error {
     /// PHP: the client's or PSR-7's own exception, thrown through.
     #[error(transparent)]
     Client(utopia_client::Error),
-    /// A command could not be built.
-    ///
-    /// PHP: `Utopia\Console\Command`'s `\InvalidArgumentException`.
-    #[error(transparent)]
-    Console(#[from] utopia_console::Error),
     /// The token cache failed.
     ///
     /// PHP: the cache adapter's own exception, thrown through.
     #[error(transparent)]
     Cache(#[from] utopia_cache::Error),
+}
+
+impl From<crate::smart_http::GitError> for Error {
+    fn from(err: crate::smart_http::GitError) -> Self {
+        Error::exception(err.to_string(), 0)
+    }
 }
 
 impl Error {
@@ -147,7 +148,6 @@ impl Error {
             Error::RepositoryNotFound(_) => "Utopia\\VCS\\Exception\\RepositoryNotFound",
             Error::Engine(e) => e.class,
             Error::Client(e) => e.php_class(),
-            Error::Console(e) => e.php_class(),
             Error::Cache(e) => e.php_class(),
         }
     }

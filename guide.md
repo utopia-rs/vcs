@@ -1,6 +1,6 @@
 # Getting started
 
-`utopia-vcs` talks to Git providers (GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket and Origin) through one contract: the `Adapter` and `Git` traits. An adapter reads and writes repositories, branches, files, commits, pull requests, comments, statuses and check runs; parses the provider's webhook deliveries into events and checks their signatures; and builds the shell command that clones one version of a repository. Payload-shaped results are `php_std::Value` arrays, key for key what the PHP library returns.
+`utopia-vcs` talks to Git providers (GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket, Origin and Entire) through one contract: the `Adapter` and `Git` traits. An adapter reads and writes repositories, branches, files, commits, pull requests, comments, statuses and check runs over provider REST APIs and pure-Rust Git Smart HTTP, and parses webhook deliveries into events and checks their signatures. Payload-shaped results are `php_std::Value` arrays, key for key what the PHP library returns.
 
 ## Read a webhook delivery
 
@@ -43,38 +43,25 @@ $events = $gitea->getEvents('push', $payload);
 echo $events[0]['branch'], "\n"; // main
 ```
 
-## Build a clone command
+## Push files over pure-Rust Git Smart HTTP
 
-The command checks out one branch, tag (or tag glob) or commit, shallow and sparse: only `rootDirectory` lands on disk. It runs in a shell; every argument is quoted.
+Write files, create branches, or tag commits directly over Git Smart HTTP without spawning a `git` subprocess:
 
-```rust
-use std::sync::Arc;
-use utopia_cache::{Cache, None as NoCache};
-use utopia_vcs::{clone_type, Adapter, Gitea};
+```rust,no_run
+use utopia_vcs::smart_http::{FileEntry, SmartHttpRemote, http_client, push_files};
 
-# async fn run() -> utopia_vcs::Result<()> {
-let mut gitea = Gitea::new(Arc::new(Cache::from_dyn(Arc::new(NoCache))));
-gitea.set_endpoint("https://gitea.example.com");
-gitea.initialize("", "", None, Some("token"), None).await?;
-
-let command = gitea.clone_command("acme", "website", "v1.*", clone_type::TAG, "/tmp/build", "apps/web")?;
-println!("{command}");
+# async fn run() -> Result<(), utopia_vcs::smart_http::GitError> {
+let client = http_client();
+let remote = SmartHttpRemote::basic_auth("https://gitea.example.com/acme/website.git", "acme", "token");
+let file = FileEntry {
+    path: vec!["apps".into(), "web".into(), "README.md".into()],
+    mode: 0o100644,
+    content: b"hello\n".to_vec(),
+};
+let sha = push_files(&client, &remote, "main", None, "", &[file], "Initial commit", "Appwrite", "bot@appwrite.io").await?;
+println!("{sha}");
 # Ok(())
 # }
-# tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(run()).unwrap();
-```
-
-```php
-use Utopia\Cache\Adapter\None;
-use Utopia\Cache\Cache;
-use Utopia\VCS\Adapter\Git;
-use Utopia\VCS\Adapter\Git\Gitea;
-
-$gitea = new Gitea(new Cache(new None()));
-$gitea->setEndpoint('https://gitea.example.com');
-$gitea->initializeVariables('', '', accessToken: 'token');
-
-echo $gitea->generateCloneCommand('acme', 'website', 'v1.*', Git::CLONE_TYPE_TAG, '/tmp/build', 'apps/web'), "\n";
 ```
 
 ## Authenticate a GitHub App

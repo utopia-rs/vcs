@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use php_std::{Array, ArrayKey, Str, Value};
 use utopia_cache::Cache;
-use utopia_console::Command;
 
 use crate::adapter::{Adapter, CheckRun, Git, VcsType, WebhookId, WebhookScope};
 use crate::error::{Error, Result};
-use crate::git::{self, clone_command, normalize_repository_path};
+use crate::git::{self, encode_repository, encode_segment, normalize_repository_path};
 use crate::github::settle;
-use crate::php::{self, at, each, empty, object, or, path, s};
+use crate::php::{self, at, each, empty, object, or, s};
+use crate::smart_http::{self, FileEntry, SmartHttpRemote};
 use crate::transport::{Call, Method, Response, Transport};
 use crate::{jwt, time};
 
@@ -24,6 +24,11 @@ pub const APP_JWT_EXPIRY: i64 = 60 * 5;
 ///
 /// PHP: `Origin::EVENT_PUSH`.
 pub const EVENT_PUSH: &str = "repository.pushed";
+
+/// The webhook event type of a comment created on a pull request.
+///
+/// PHP: `Origin::EVENT_PULL_REQUEST_COMMENT`.
+pub const EVENT_PULL_REQUEST_COMMENT: &str = "pull_request.comment.created";
 
 /// Origin's pull request lifecycle events as the GitHub-style actions
 /// consumers switch on (a merge closes the pull request).
@@ -70,7 +75,7 @@ impl Origin {
     pub fn new(cache: Arc<Cache>) -> Self {
         Origin {
             cache,
-            transport: Transport::new("https://api.cursor.com/v1/origin"),
+            transport: Transport::new("origin", "https://api.cursor.com/v1/origin"),
             web_endpoint: "https://cursor.com/codebase".into(),
             git_endpoint: "https://origin.cursor.com".into(),
             access_token: String::new(),
@@ -117,8 +122,8 @@ impl Origin {
     }
 
     /// `/repos/<owner>/<repository>`, each segment encoded.
-    fn repository_path(owner: &str, repository_name: &str) -> String {
-        format!("/repos/{}/{}", raw(owner), raw(repository_name))
+    fn repository_path(owner: &str, repository_name: &str) -> Result<String> {
+        Ok(format!("/repos/{}", encode_repository(owner, repository_name)?))
     }
 
     /// Signs the EdDSA app JWT and exchanges it for an installation token.
@@ -131,7 +136,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("/app/installations/{}/access_tokens", self.installation_id))
+                Call::post(format!("/app/installations/{}/access_tokens", raw(&self.installation_id)?))
                     .auth(self.app_bearer())
                     .params(object([
                         ("scopes", Value::Array(Array::new())),
@@ -167,7 +172,7 @@ impl Origin {
     /// The app JWT: EdDSA, `kid` and `iss` the app id, audience
     /// `origin-apps`.
     fn app_jwt(&self, private_key: &str, app_id: &str) -> Result<String> {
-        let secret = ed25519_secret_key(private_key)?;
+        let secret = jwt::ed25519_private_key(private_key, "Origin")?;
         let iat = time::now();
         let header = object([("alg", s("EdDSA")), ("kid", s(app_id)), ("typ", s("JWT"))]);
         let claims = object([
@@ -305,7 +310,7 @@ impl Origin {
             if php::string(&or(at(&key, "kid"), "")) != kid {
                 continue;
             }
-            if let Some(public) = ed25519_public_key(&php::string(&at(&key, "x"))) {
+            if let Some(public) = jwt::ed25519_public_key(&php::string(&at(&key, "x"))) {
                 return Ok(public);
             }
         }
@@ -316,10 +321,10 @@ impl Origin {
     async fn installation(&self, installation_id: &str) -> Result<Value> {
         let response = self
             .transport
-            .call(Call::get(format!("/app/installations/{installation_id}")).auth(self.app_bearer()))
+            .call(Call::get(format!("/app/installations/{}", raw(installation_id)?)).auth(self.app_bearer()))
             .await?;
         if response.status >= 400 {
-            return Err(request_failed("Failed to get installation {$installationId}", &response));
+            return Err(request_failed(&format!("Failed to get installation {installation_id}"), &response));
         }
         Ok(array_or_empty(response.body))
     }
@@ -417,7 +422,7 @@ impl Origin {
             let response =
                 self.transport.call(Call::get(path).auth(authorization.clone()).params(Value::Array(query))).await?;
             if response.status >= 400 {
-                return Err(request_failed("Failed to list {$field}", &response));
+                return Err(request_failed(&format!("Failed to list {field}"), &response));
             }
             let body = array_or_empty(response.body);
             let page = match at(&body, field) {
@@ -436,10 +441,10 @@ impl Origin {
     /// A check run as fetched.
     async fn fetch_check_run(&self, owner: &str, repository_name: &str, check_run_id: &str) -> Result<Value> {
         let response = self
-            .get(format!("{}/check-runs/{}", Self::repository_path(owner, repository_name), raw(check_run_id)), None)
+            .get(format!("{}/check-runs/{}", Self::repository_path(owner, repository_name)?, raw(check_run_id)?), None)
             .await?;
         if response.status >= 400 {
-            return Err(request_failed("Failed to get check run {$checkRunId}", &response));
+            return Err(request_failed(&format!("Failed to get check run {check_run_id}"), &response));
         }
         Ok(array_or_empty(response.body))
     }
@@ -448,12 +453,12 @@ impl Origin {
     async fn fetch_check_suite(&self, owner: &str, repository_name: &str, check_suite_id: &str) -> Result<Value> {
         let response = self
             .get(
-                format!("{}/check-suites/{}", Self::repository_path(owner, repository_name), raw(check_suite_id)),
+                format!("{}/check-suites/{}", Self::repository_path(owner, repository_name)?, raw(check_suite_id)?),
                 None,
             )
             .await?;
         if response.status >= 400 {
-            return Err(request_failed("Failed to get check suite {$checkSuiteId}", &response));
+            return Err(request_failed(&format!("Failed to get check suite {check_suite_id}"), &response));
         }
         Ok(array_or_empty(response.body))
     }
@@ -486,7 +491,7 @@ impl Origin {
                 s(format!(
                     "{}{}/check-runs/{}",
                     self.transport.endpoint,
-                    Self::repository_path(owner, repository_name),
+                    format_args!("/repos/{}/{}", php::rawurlencode(owner), php::rawurlencode(repository_name)),
                     php::text(&id)
                 )),
             ),
@@ -515,75 +520,17 @@ impl Origin {
         ])
     }
 
-    /// The Git HTTPS URL with the installation token as Basic credentials
-    /// (user `x-access-token`).
-    fn authenticated_clone_url(&self, owner: &str, repository_name: &str) -> String {
-        let credentials = if php::filled(&self.access_token) {
-            format!("x-access-token:{}@", php_std::encoding::urlencode(self.access_token.as_bytes()))
-        } else {
-            String::new()
-        };
-        let host = self.git_endpoint.get("https://".len()..).unwrap_or("");
-        format!(
-            "https://{credentials}{host}/{}/{}.git",
-            php_std::encoding::urlencode(owner.as_bytes()),
-            php_std::encoding::urlencode(repository_name.as_bytes())
-        )
-    }
-
-    /// Runs a command and fails with what it printed, the token scrubbed out.
-    async fn execute(&self, command: &Command, action: &str) -> Result<Vec<u8>> {
-        let output = utopia_console::execute(command, b"", None, None).await?;
-        if output.status != 0 {
-            let mut printed = output.stdout.clone();
-            printed.push(b'\n');
-            printed.extend_from_slice(&output.stderr);
-            let mut printed = php_std::string::trim(&printed, b" \t\n\r\0\x0B").to_vec();
-            if php::filled(&self.access_token) {
-                for secret in [
-                    self.access_token.clone().into_bytes(),
-                    php_std::encoding::urlencode(self.access_token.as_bytes()).into_bytes(),
-                ] {
-                    printed = php_std::string::str_replace(&secret, b"***", &printed).0.into_owned();
-                }
-            }
-            let mut message = format!("{action} failed: ").into_bytes();
-            message.extend_from_slice(&printed);
-            return Err(Error::exception(message, 0));
-        }
-        Ok(output.stdout)
-    }
-
-    /// Whether a command succeeds.
-    async fn try_execute(&self, command: &Command) -> Result<bool> {
-        Ok(utopia_console::execute(command, b"", None, None).await?.status == 0)
-    }
-
-    async fn temporary_directory(&self) -> Result<String> {
-        let directory = format!(
-            "{}/utopia-vcs-origin-{}",
-            std::env::temp_dir().to_string_lossy().trim_end_matches('/'),
-            php_std::system::uniqid("", false)
-        );
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(|_| Error::exception("Failed to create a temporary directory for the Git operation.", 0))?;
-        Ok(directory)
-    }
-
-    async fn remove_directory(&self, directory: &str) -> Result<()> {
-        if std::path::Path::new(directory).is_dir() {
-            let _ = utopia_console::execute(&Command::new("rm")?.flag("-rf")?.argument(directory)?, b"", None, None)
-                .await?;
-        }
-        Ok(())
+    /// Pure-Rust Git Smart HTTP remote authenticated with the installation token.
+    pub async fn smart_http_remote(&self, owner: &str, repository_name: &str) -> Result<SmartHttpRemote> {
+        let url = Git::repository_clone_url(self, owner, repository_name).await?;
+        Ok(SmartHttpRemote::from_url(&url, Git::repository_clone_headers(self)))
     }
 
     /// Updates a pull request's title, body, state (`open`, `closed`), draft
     /// flag or base; `None` leaves a field as it is.
     ///
     /// PHP: `updatePullRequest()`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the arguments of the PHP method")]
     pub async fn update_pull_request(
         &self,
         owner: &str,
@@ -614,7 +561,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::new(Method::Patch, format!("{}/pulls/{number}", Self::repository_path(owner, repository_name)))
+                Call::new(Method::Patch, format!("{}/pulls/{number}", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(params),
             )
@@ -633,7 +580,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/pulls/{number}/merge", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/pulls/{number}/merge", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer()),
             )
             .await?;
@@ -671,7 +618,7 @@ impl Origin {
         }
         let pulls = self
             .collect_pages(
-                &format!("{}/pulls", Self::repository_path(owner, repository_name)),
+                &format!("{}/pulls", Self::repository_path(owner, repository_name)?),
                 "pullRequests",
                 params,
                 None,
@@ -685,7 +632,7 @@ impl Origin {
     /// PHP: `listPullRequestComments()`.
     pub async fn list_pull_request_comments(&self, owner: &str, repository_name: &str, number: i64) -> Result<Value> {
         self.collect_pages(
-            &format!("{}/pulls/{number}/comments", Self::repository_path(owner, repository_name)),
+            &format!("{}/pulls/{number}/comments", Self::repository_path(owner, repository_name)?),
             "comments",
             Vec::new(),
             None,
@@ -698,7 +645,7 @@ impl Origin {
     /// PHP: `listPullRequestCommits()`.
     pub async fn list_pull_request_commits(&self, owner: &str, repository_name: &str, number: i64) -> Result<Value> {
         self.collect_pages(
-            &format!("{}/pulls/{number}/commits", Self::repository_path(owner, repository_name)),
+            &format!("{}/pulls/{number}/commits", Self::repository_path(owner, repository_name)?),
             "commits",
             Vec::new(),
             None,
@@ -726,7 +673,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/pulls/{number}/reviews", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/pulls/{number}/reviews", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(params),
             )
@@ -742,7 +689,7 @@ impl Origin {
     /// PHP: `listPullRequestReviews()`.
     pub async fn list_pull_request_reviews(&self, owner: &str, repository_name: &str, number: i64) -> Result<Value> {
         self.collect_pages(
-            &format!("{}/pulls/{number}/reviews", Self::repository_path(owner, repository_name)),
+            &format!("{}/pulls/{number}/reviews", Self::repository_path(owner, repository_name)?),
             "reviews",
             Vec::new(),
             None,
@@ -768,8 +715,8 @@ impl Origin {
                     Method::Patch,
                     format!(
                         "{}/pulls/{number}/reviews/{}",
-                        Self::repository_path(owner, repository_name),
-                        raw(review_id)
+                        Self::repository_path(owner, repository_name)?,
+                        raw(review_id)?
                     ),
                 )
                 .auth(self.bearer())
@@ -800,8 +747,8 @@ impl Origin {
                     Method::Put,
                     format!(
                         "{}/pulls/{number}/reviews/{}/dismissals",
-                        Self::repository_path(owner, repository_name),
-                        raw(review_id)
+                        Self::repository_path(owner, repository_name)?,
+                        raw(review_id)?
                     ),
                 )
                 .auth(self.bearer())
@@ -822,7 +769,7 @@ impl Origin {
         let params = if sha.is_empty() { Vec::new() } else { vec![("sha", s(sha))] };
         let commits = self
             .collect_pages(
-                &format!("{}/commits", Self::repository_path(owner, repository_name)),
+                &format!("{}/commits", Self::repository_path(owner, repository_name)?),
                 "commits",
                 params,
                 None,
@@ -866,7 +813,7 @@ impl Origin {
     /// PHP: `listCommitFiles()`.
     pub async fn list_commit_files(&self, owner: &str, repository_name: &str, sha: &str) -> Result<Value> {
         self.collect_pages(
-            &format!("{}/commits/{}/files", Self::repository_path(owner, repository_name), raw(sha)),
+            &format!("{}/commits/{}/files", Self::repository_path(owner, repository_name)?, raw(sha)?),
             "files",
             Vec::new(),
             None,
@@ -880,7 +827,7 @@ impl Origin {
     pub async fn compare_commits(&self, owner: &str, repository_name: &str, base: &str, head: &str) -> Result<Value> {
         let response = self
             .get(
-                format!("{}/compare/{}...{}", Self::repository_path(owner, repository_name), raw(base), raw(head)),
+                format!("{}/compare/{}...{}", Self::repository_path(owner, repository_name)?, raw(base)?, raw(head)?),
                 None,
             )
             .await?;
@@ -890,12 +837,106 @@ impl Origin {
         Ok(array_or_empty(response.body))
     }
 
+    /// The web address of a pull request.
+    ///
+    /// PHP: `getPullRequestUrl()`.
+    pub fn pull_request_url(&self, owner: &str, repository_name: &str, pull_request_number: i64) -> String {
+        format!("{}/pull/{pull_request_number}", self.repository_url(owner, repository_name))
+    }
+
+    /// A user's permission on a repository, combined from their direct and
+    /// inherited grants: `read`, `write`, `admin` or `custom`. Empty when the
+    /// user has no access, which Origin does not tell apart from an unknown
+    /// user or repository. Needs the `repository:members:read` scope.
+    ///
+    /// PHP: `getCollaboratorPermission()`.
+    pub async fn collaborator_permission(&self, owner: &str, repository_name: &str, user_id: &str) -> Result<String> {
+        let response = self
+            .get(
+                format!(
+                    "{}/collaborators/{}/permission",
+                    Self::repository_path(owner, repository_name)?,
+                    raw(user_id)?
+                ),
+                None,
+            )
+            .await?;
+        if response.status == 404 {
+            return Ok(String::new());
+        }
+        if response.status >= 400 {
+            return Err(request_failed("Failed to get collaborator permission", &response));
+        }
+        Ok(text(&at(&array_or_empty(response.body), "permission")))
+    }
+
+    /// Mints an installation access token attenuated to `repository_ids` and
+    /// `scopes`, for a client that acts on them without the app's key. Empty
+    /// lists inherit the installation's whole grant. The token expires within
+    /// 15 minutes.
+    ///
+    /// PHP: `createAccessToken()`.
+    pub async fn create_access_token(&self, repository_ids: &[&str], scopes: &[&str]) -> Result<crate::AccessToken> {
+        let response = self
+            .transport
+            .call(
+                Call::post(format!("/app/installations/{}/access_tokens", raw(&self.installation_id)?))
+                    .auth(self.app_bearer())
+                    .params(object([
+                        ("scopes", php::list(scopes.iter().map(s).collect())),
+                        ("repositoryIds", php::list(repository_ids.iter().map(s).collect())),
+                    ])),
+            )
+            .await?;
+        match (&response.body, at(&response.body, "token"), at(&response.body, "expiresAt")) {
+            (Value::Array(_), Value::Str(token), Value::Str(expires_at)) => Ok(crate::AccessToken {
+                token: php::text(token.as_bytes()),
+                expires_at: php::text(expires_at.as_bytes()),
+            }),
+            _ => Err(request_failed("Failed to create access token", &response)),
+        }
+    }
+
+    /// The files that differ between two commits, in the shape
+    /// `pull_request_files` reports: `filename`, `status` and, for a rename,
+    /// `previous_filename`. As with [`Self::compare_commits`], refs containing
+    /// `/` must be passed as their SHA.
+    ///
+    /// PHP: `compareFiles()`.
+    pub async fn compare_files(
+        &self,
+        owner: &str,
+        repository_name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<Value>> {
+        let path =
+            format!("{}/compare/{}...{}/files", Self::repository_path(owner, repository_name)?, raw(base)?, raw(head)?);
+        let files = self.collect_pages(&path, "files", Vec::new(), None).await?;
+        let string = |file: &Value, key: &str| match at(file, key) {
+            text @ Value::Str(_) => text,
+            _ => s(""),
+        };
+        Ok(each(&files)
+            .iter()
+            .filter(|file| php::is_array(file))
+            .map(|file| {
+                object([
+                    ("filename", string(file, "filename")),
+                    ("status", string(file, "status")),
+                    ("previous_filename", string(file, "previousFilename")),
+                ])
+            })
+            .collect())
+    }
+
     /// A Git blob, decoded, as `{sha, size, content}`.
     ///
     /// PHP: `getBlob()`.
     pub async fn blob(&self, owner: &str, repository_name: &str, sha: &str) -> Result<Value> {
-        let response =
-            self.get(format!("{}/git/blobs/{}", Self::repository_path(owner, repository_name), raw(sha)), None).await?;
+        let response = self
+            .get(format!("{}/git/blobs/{}", Self::repository_path(owner, repository_name)?, raw(sha)?), None)
+            .await?;
         if response.status >= 400 {
             return Err(Error::file_not_found());
         }
@@ -929,7 +970,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/contents:batchGet", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/contents:batchGet", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(params),
             )
@@ -976,7 +1017,7 @@ impl Origin {
     pub async fn list_check_runs_for_commit(&self, owner: &str, repository_name: &str, sha: &str) -> Result<Value> {
         let runs = self
             .collect_pages(
-                &format!("{}/commits/{}/check-runs", Self::repository_path(owner, repository_name), raw(sha)),
+                &format!("{}/commits/{}/check-runs", Self::repository_path(owner, repository_name)?, raw(sha)?),
                 "checkRuns",
                 Vec::new(),
                 None,
@@ -998,8 +1039,8 @@ impl Origin {
             .collect_pages(
                 &format!(
                     "{}/check-suites/{}/check-runs",
-                    Self::repository_path(owner, repository_name),
-                    raw(check_suite_id)
+                    Self::repository_path(owner, repository_name)?,
+                    raw(check_suite_id)?
                 ),
                 "checkRuns",
                 Vec::new(),
@@ -1057,7 +1098,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/check-runs:batchUpsert", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/check-runs:batchUpsert", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([
                         ("headSha", s(head_sha)),
@@ -1109,12 +1150,12 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::new(Method::Delete, format!("/app/installations/{}", raw(installation_id)))
+                Call::new(Method::Delete, format!("/app/installations/{}", raw(installation_id)?))
                     .auth(self.app_bearer()),
             )
             .await?;
         if response.status >= 400 {
-            return Err(request_failed("Failed to delete installation {$installationId}", &response));
+            return Err(request_failed(&format!("Failed to delete installation {installation_id}"), &response));
         }
         Ok(true)
     }
@@ -1223,7 +1264,7 @@ impl Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}:syncMirror", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}:syncMirror", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(params),
             )
@@ -1235,9 +1276,14 @@ impl Origin {
     }
 }
 
-/// `rawurlencode()`.
-fn raw(s: &str) -> String {
-    php_std::encoding::rawurlencode(s.as_bytes())
+/// `\is_scalar($value) ? (string) $value : ''`.
+fn text(value: &Value) -> String {
+    php::text(&php::string(&php::scalar_string(value)))
+}
+
+/// A value as a single segment of a request path.
+fn raw(value: &str) -> Result<String> {
+    encode_segment(value, "Repository")
 }
 
 /// The array, or an empty one.
@@ -1313,89 +1359,6 @@ fn output(run: &CheckRun) -> Option<Value> {
     Some(output)
 }
 
-/// `preg_replace('/-----[A-Z ]+-----|\s+/', '', $pem)`: a PEM's base64 body.
-fn pem_body(pem: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pem.len());
-    let mut i = 0;
-    while i < pem.len() {
-        if pem[i..].starts_with(b"-----") {
-            let run = pem[i + 5..].iter().take_while(|b| b.is_ascii_uppercase() || **b == b' ').count();
-            if run > 0 && pem[i + 5 + run..].starts_with(b"-----") {
-                i += 10 + run;
-                continue;
-            }
-        }
-        if matches!(pem[i], b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
-            i += 1;
-            continue;
-        }
-        out.push(pem[i]);
-        i += 1;
-    }
-    out
-}
-
-/// The libsodium Ed25519 secret key a configured private key stands for: a
-/// PKCS#8 PEM, a base64 32-byte seed or a base64 64-byte secret key.
-fn ed25519_secret_key(private_key: &str) -> Result<Vec<u8>> {
-    let key = php_std::string::trim(private_key.as_bytes(), b" \t\n\r\0\x0B");
-    let seed = if php::contains(key, b"-----BEGIN") {
-        let der = php_std::encoding::base64_decode(&pem_body(key), true)
-            .ok_or_else(|| Error::exception("Failed to decode the Origin private key PEM.", 0))?;
-        let marker = b"\x04\x22\x04\x20";
-        let seed = der.windows(4).position(|w| w == marker).map(|at| {
-            let start = at + 4;
-            der[start..(start + 32).min(der.len())].to_vec()
-        });
-        match seed {
-            Some(seed) if seed.len() == 32 => seed,
-            _ => return Err(Error::exception("The Origin private key is not an Ed25519 PKCS#8 key.", 0)),
-        }
-    } else {
-        let translated: Vec<u8> = key
-            .iter()
-            .map(|b| match b {
-                b'-' => b'+',
-                b'_' => b'/',
-                other => *other,
-            })
-            .collect();
-        let decoded = php_std::encoding::base64_decode(&translated, true)
-            .ok_or_else(|| Error::exception("Failed to decode the Origin private key.", 0))?;
-        if decoded.len() == 64 {
-            return Ok(decoded);
-        }
-        if decoded.len() != 32 {
-            return Err(Error::exception("The Origin private key has an unexpected length.", 0));
-        }
-        decoded
-    };
-    jwt::ed25519_secret_key(&seed).ok_or_else(|| Error::exception("The Origin private key is not an Ed25519 key.", 0))
-}
-
-/// The raw Ed25519 public key a verification key stands for: an SPKI PEM,
-/// or base64/base64url raw bytes.
-fn ed25519_public_key(signature_key: &[u8]) -> Option<Vec<u8>> {
-    let key = php_std::string::trim(signature_key, b" \t\n\r\0\x0B");
-    if php::contains(key, b"-----BEGIN") {
-        let der = php_std::encoding::base64_decode(&pem_body(key), true)?;
-        let marker = b"\x03\x21\x00";
-        let at = der.windows(3).position(|w| w == marker)?;
-        let start = at + 3;
-        let public = der[start..(start + 32).min(der.len())].to_vec();
-        return (public.len() == 32).then_some(public);
-    }
-    let translated: Vec<u8> = key
-        .iter()
-        .map(|b| match b {
-            b'-' => b'+',
-            b'_' => b'/',
-            other => *other,
-        })
-        .collect();
-    php_std::encoding::base64_decode(&translated, true).filter(|d| d.len() == 32)
-}
-
 /// `preg_match('/^[0-9a-f]{40}([0-9a-f]{24})?$/i', $ref)`: a full commit
 /// SHA (a final newline allowed, as `$` allows it).
 fn is_sha(reference: &str) -> bool {
@@ -1403,31 +1366,18 @@ fn is_sha(reference: &str) -> bool {
     (body.len() == 40 || body.len() == 64) && body.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A file path confined to the repository, normalized lexically.
-fn confined_path(filepath: &str) -> Result<String> {
-    let mut segments: Vec<&str> = Vec::new();
-    let replaced = filepath.replace('\\', "/");
-    for segment in replaced.split('/') {
-        match segment {
-            "" | "." => continue,
-            ".." => {
-                if segments.pop().is_none() {
-                    return Err(Error::exception(format!("File path escapes the repository: {filepath}"), 0));
-                }
-            }
-            other => segments.push(other),
-        }
-    }
-    if segments.is_empty() {
-        return Err(Error::exception(format!("File path names no file: {filepath}"), 0));
-    }
-    Ok(segments.join("/"))
-}
-
 #[async_trait]
 impl Adapter for Origin {
     fn name(&self) -> &str {
         "origin"
+    }
+
+    fn set_self_signed(&mut self, self_signed: bool) {
+        self.transport.self_signed = self_signed;
+    }
+
+    fn is_self_signed(&self) -> bool {
+        self.transport.self_signed
     }
 
     fn vcs_type(&self) -> VcsType {
@@ -1495,7 +1445,7 @@ impl Adapter for Origin {
             if !token.is_empty() {
                 php::set(&mut params, "pageToken", s(&token));
             }
-            let response = self.get(format!("/repos/{}", raw(owner)), Some(params)).await?;
+            let response = self.get(format!("/repos/{}", raw(owner)?), Some(params)).await?;
             if response.status == 403 || response.status == 404 {
                 return self.search_installation_repositories(owner, page, per_page, search).await;
             }
@@ -1531,12 +1481,12 @@ impl Adapter for Origin {
     }
 
     async fn repository(&self, owner: &str, repository_name: &str) -> Result<Value> {
-        let response = self.get(Self::repository_path(owner, repository_name), None).await?;
+        let response = self.get(Self::repository_path(owner, repository_name)?, None).await?;
         if response.status == 403 || response.status == 404 {
             return Err(Error::RepositoryNotFound("Repository not found.".into()));
         }
         if response.status >= 400 {
-            return Err(request_failed("Failed to get repository {$repositoryName}", &response));
+            return Err(request_failed(&format!("Failed to get repository {repository_name}"), &response));
         }
         Ok(normalize_repository(array_or_empty(response.body)))
     }
@@ -1552,7 +1502,7 @@ impl Adapter for Origin {
     async fn pull_request_from_branch(&self, owner: &str, repository_name: &str, branch: &str) -> Result<Value> {
         let response = self
             .get(
-                format!("{}/pulls", Self::repository_path(owner, repository_name)),
+                format!("{}/pulls", Self::repository_path(owner, repository_name)?),
                 Some(object([("head", s(branch)), ("state", s("open")), ("pageSize", Value::Int(1))])),
             )
             .await?;
@@ -1570,7 +1520,7 @@ impl Adapter for Origin {
 
     async fn pull_request(&self, owner: &str, repository_name: &str, number: i64) -> Result<Value> {
         let response =
-            self.get(format!("{}/pulls/{number}", Self::repository_path(owner, repository_name)), None).await?;
+            self.get(format!("{}/pulls/{number}", Self::repository_path(owner, repository_name)?), None).await?;
         if response.status >= 400 {
             return Err(request_failed("Failed to get pull request", &response));
         }
@@ -1579,7 +1529,7 @@ impl Adapter for Origin {
 
     async fn pull_request_files(&self, owner: &str, repository_name: &str, number: i64) -> Result<Value> {
         self.collect_pages(
-            &format!("{}/pulls/{number}/files", Self::repository_path(owner, repository_name)),
+            &format!("{}/pulls/{number}/files", Self::repository_path(owner, repository_name)?),
             "files",
             Vec::new(),
             None,
@@ -1591,7 +1541,7 @@ impl Adapter for Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/pulls/{number}/comments", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/pulls/{number}/comments", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([("body", s(comment))])),
             )
@@ -1609,7 +1559,10 @@ impl Adapter for Origin {
 
     async fn comment(&self, owner: &str, repository_name: &str, comment_id: &str) -> Result<String> {
         let response = self
-            .get(format!("{}/pulls/comments/{}", Self::repository_path(owner, repository_name), raw(comment_id)), None)
+            .get(
+                format!("{}/pulls/comments/{}", Self::repository_path(owner, repository_name)?, raw(comment_id)?),
+                None,
+            )
             .await?;
         if response.status >= 400 {
             return Ok(String::new());
@@ -1630,7 +1583,7 @@ impl Adapter for Origin {
             .call(
                 Call::new(
                     Method::Patch,
-                    format!("{}/pulls/comments/{}", Self::repository_path(owner, repository_name), raw(comment_id)),
+                    format!("{}/pulls/comments/{}", Self::repository_path(owner, repository_name)?, raw(comment_id)?),
                 )
                 .auth(self.bearer())
                 .params(object([("body", s(comment))])),
@@ -1647,29 +1600,11 @@ impl Adapter for Origin {
         Ok(php::text(&php::string(&at(&body, "id"))))
     }
 
-    fn clone_command(
-        &self,
-        owner: &str,
-        repository_name: &str,
-        version: &str,
-        version_type: &str,
-        directory: &str,
-        root_directory: &str,
-    ) -> Result<Command> {
-        clone_command(
-            &self.authenticated_clone_url(owner, repository_name),
-            version,
-            version_type,
-            directory,
-            root_directory,
-        )
-    }
-
     /// Origin signs `"<webhook-id>.<webhook-timestamp>.<body>"` (the caller
     /// assembles it) with Ed25519 over its lowercase hex SHA-256; the header
     /// may carry several space-separated `v1ed,<base64>` signatures.
     fn validate_webhook_event(&self, payload: &[u8], signature: &[u8], signature_key: &[u8]) -> bool {
-        let Some(public) = ed25519_public_key(signature_key) else { return false };
+        let Some(public) = jwt::ed25519_public_key(signature_key) else { return false };
         use sha2::Digest as _;
         let digest = crate::webhook::hex(&sha2::Sha256::digest(payload));
         let trimmed = php_std::string::trim(signature, b" \t\n\r\0\x0B");
@@ -1725,6 +1660,9 @@ impl Adapter for Origin {
             && let Some((_, action)) = PULL_REQUEST_ACTIONS.iter().find(|(name, _)| name.as_bytes() == k.as_bytes())
         {
             return Ok(vec![self.pull_request_event(action, &body, &installation_id)]);
+        }
+        if kind == *EVENT_PULL_REQUEST_COMMENT.as_bytes() {
+            return Ok(vec![self.comment_event(&body, &installation_id)]);
         }
         if let Some(action) = kind.strip_prefix(b"installation.") {
             let installation = array_or_empty(at(&body, "installation"));
@@ -1794,7 +1732,7 @@ impl Adapter for Origin {
                 php::set(&mut params, "pageToken", s(&token));
             }
             let response =
-                self.get(format!("{}/branches", Self::repository_path(owner, repository_name)), Some(params)).await?;
+                self.get(format!("{}/branches", Self::repository_path(owner, repository_name)?), Some(params)).await?;
             if response.status >= 400 {
                 // A missing repository, or one with no commits yet, has no branches.
                 return Ok(Vec::new());
@@ -1816,7 +1754,7 @@ impl Adapter for Origin {
     async fn list_tags(&self, owner: &str, repository_name: &str, search: &str) -> Result<Vec<Value>> {
         let response = self
             .get(
-                format!("{}/git/matching-refs", Self::repository_path(owner, repository_name)),
+                format!("{}/git/matching-refs", Self::repository_path(owner, repository_name)?),
                 Some(object([("ref", s("tags/"))])),
             )
             .await?;
@@ -1876,7 +1814,7 @@ impl Adapter for Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([
                         ("headSha", s(sha)),
@@ -1930,7 +1868,7 @@ impl Adapter for Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([
                         ("headSha", s(head_sha)),
@@ -2010,13 +1948,13 @@ impl Adapter for Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/check-runs", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([("headSha", field("sha")), ("checkSuite", check_suite), ("checkRun", check_run)])),
             )
             .await?;
         if response.status >= 400 {
-            return Err(request_failed("Failed to update check run {$checkRunId}", &response));
+            return Err(request_failed(&format!("Failed to update check run {check_run_id}"), &response));
         }
         let body = array_or_empty(response.body);
         Ok(self.normalize_check_run(&array_or_empty(at(&body, "checkRun")), owner, repository_name))
@@ -2031,7 +1969,7 @@ impl Adapter for Origin {
         branch: &str,
         recursive: bool,
     ) -> Result<Vec<Value>> {
-        let base = Self::repository_path(owner, repository_name);
+        let base = Self::repository_path(owner, repository_name)?;
         let mut sha = branch.to_owned();
         if !is_sha(branch) {
             let encoded = php_std::encoding::rawurlencode(branch.as_bytes()).replace("%2F", "/");
@@ -2072,7 +2010,7 @@ impl Adapter for Origin {
             php::set(&mut params, "ref", s(reference));
         }
         let response =
-            self.get(format!("{}/contents", Self::repository_path(owner, repository_name)), Some(params)).await?;
+            self.get(format!("{}/contents", Self::repository_path(owner, repository_name)?), Some(params)).await?;
         if response.status >= 400 {
             return Ok(Vec::new());
         }
@@ -2109,7 +2047,7 @@ impl Adapter for Origin {
             php::set(&mut params, "ref", s(reference));
         }
         let response =
-            self.get(format!("{}/contents", Self::repository_path(owner, repository_name)), Some(params)).await?;
+            self.get(format!("{}/contents", Self::repository_path(owner, repository_name)?), Some(params)).await?;
         if response.status != 200 {
             return Err(Error::file_not_found());
         }
@@ -2130,7 +2068,7 @@ impl Adapter for Origin {
 
     async fn commit(&self, owner: &str, repository_name: &str, commit_hash: &str) -> Result<Value> {
         let response = self
-            .get(format!("{}/commits/{}", Self::repository_path(owner, repository_name), raw(commit_hash)), None)
+            .get(format!("{}/commits/{}", Self::repository_path(owner, repository_name)?, raw(commit_hash)?), None)
             .await?;
         if response.status == 404 {
             return Err(Error::RepositoryNotFound("Commit not found.".into()));
@@ -2211,6 +2149,14 @@ impl Origin {
                 ("repositoryUrl", s(&repository_url)),
                 ("installationId", s(installation_id)),
                 ("commitHash", s(&commit_hash)),
+                (
+                    "previousCommitHash",
+                    match at(&update, "before") {
+                        before @ Value::Str(_) => before,
+                        _ => s(""),
+                    },
+                ),
+                ("forced", Value::Bool(or(at(&update, "forced"), false).truthy())),
                 ("owner", s(&owner)),
                 ("authorUrl", s("")),
                 ("authorAvatarUrl", s("")),
@@ -2232,6 +2178,76 @@ impl Origin {
             ]));
         }
         events
+    }
+
+    /// A comment created on a pull request, in the shape GitHub's comment
+    /// events are reported in. Every Origin comment belongs to a thread: one
+    /// that opens an inline or file thread is a `review` comment whose thread
+    /// is its own, one that opens a general-discussion thread is an `issue`
+    /// comment, and a reply carries only its thread's id, so it is a `review`
+    /// comment in that thread, whichever kind the thread is.
+    fn comment_event(&self, body: &Value, installation_id: &[u8]) -> Value {
+        let pull_request = array_or_empty(at(body, "pullRequest"));
+        let repository = array_or_empty(at(&pull_request, "repository"));
+        let repository_owner = array_or_empty(at(&repository, "owner"));
+        let comment = array_or_empty(at(body, "comment"));
+        let thread = array_or_empty(at(&comment, "thread"));
+        let author = array_or_empty(at(&comment, "author"));
+        let user = array_or_empty(at(&author, "user"));
+        let app = array_or_empty(at(&author, "app"));
+        let service_account = array_or_empty(at(&author, "serviceAccount"));
+
+        let owner = text(&or(at(&repository_owner, "slug"), ""));
+        let repository_name = text(&or(at(&repository, "name"), ""));
+        let pull_request_number = php::int(&php::numeric_int(&at(&pull_request, "number")));
+        let thread_id = text(&or(at(&thread, "id"), ""));
+
+        // An opening comment carries its thread's anchor or timestamps; a reply only the thread's id.
+        let is_reply = match &thread {
+            Value::Array(keys) => keys.keys().all(|k| matches!(k, php_std::types::KeyRef::Str(b"id"))),
+            _ => true,
+        };
+        let is_inline = !text(&or(at(&thread, "path"), "")).is_empty();
+        let kind = if is_reply || is_inline { "review" } else { "issue" };
+        let filled = |value: &Value| matches!(value, Value::Array(a) if !a.is_empty());
+        let author_type = if filled(&app) {
+            "App"
+        } else if filled(&service_account) {
+            "Bot"
+        } else {
+            "User"
+        };
+        let first = |candidates: [Value; 4]| {
+            candidates.into_iter().find(|v| !matches!(v, Value::Null)).unwrap_or_else(|| s(""))
+        };
+        let comment_url = if !owner.is_empty() && !repository_name.is_empty() && pull_request_number > 0 {
+            self.pull_request_url(&owner, &repository_name, pull_request_number)
+        } else {
+            String::new()
+        };
+        object([
+            ("repositoryId", s(text(&or(at(&repository, "id"), "")))),
+            ("repositoryName", s(&repository_name)),
+            ("owner", s(&owner)),
+            ("installationId", s(installation_id)),
+            ("pullRequestNumber", Value::Int(pull_request_number)),
+            ("action", s("created")),
+            ("commentId", s(text(&or(at(&comment, "id"), "")))),
+            ("commentKind", s(kind)),
+            ("commentThreadId", s(if kind == "review" { thread_id.as_str() } else { "" })),
+            ("commentReplyToId", s(if is_reply { thread_id.as_str() } else { "" })),
+            ("commentBody", s(text(&or(at(&comment, "body"), "")))),
+            ("commentUrl", s(comment_url)),
+            (
+                "commentAuthor",
+                s(text(&first([at(&user, "handle"), at(&user, "id"), at(&app, "id"), at(&service_account, "id")]))),
+            ),
+            (
+                "commentAuthorId",
+                s(text(&first([at(&user, "id"), at(&app, "id"), at(&service_account, "id"), Value::Null]))),
+            ),
+            ("commentAuthorType", s(author_type)),
+        ])
     }
 
     fn pull_request_event(&self, action: &str, body: &Value, installation_id: &[u8]) -> Value {
@@ -2284,8 +2300,8 @@ impl Origin {
 
 #[async_trait]
 impl Git for Origin {
-    /// Origin has no contents-write API: the file is committed locally and
-    /// pushed over Git HTTPS.
+    /// Origin has no contents-write API: the file is committed in memory and
+    /// pushed over pure-Rust Git Smart HTTP.
     async fn create_file(
         &self,
         owner: &str,
@@ -2295,93 +2311,34 @@ impl Git for Origin {
         message: &str,
         branch: &str,
     ) -> Result<Value> {
-        let relative = confined_path(filepath)?;
+        let relative = git::confined_path(filepath)?;
         let repository = self.repository(owner, repository_name).await?;
         let default_branch = php::text(&php::string(&or(at(&repository, "defaultBranch"), "main")));
         let target = if php::filled(branch) { branch.to_owned() } else { default_branch.clone() };
-        let remote = self.authenticated_clone_url(owner, repository_name);
-        let directory = self.temporary_directory().await?;
-
-        let result = async {
-            self.execute(&git::git(&directory)?.argument("init")?.flag("-q")?, "Initializing the working repository")
-                .await?;
-            let fetch = |reference: String| -> Result<Command> {
-                Ok(git::git(&directory)?
-                    .argument("fetch")?
-                    .flag("-q")?
-                    .option("--depth", "1")?
-                    .argument(remote.as_str())?
-                    .argument(reference)?)
-            };
-            let mut has_base = self.try_execute(&fetch(format!("refs/heads/{target}"))?).await?;
-            if !has_base && !["", "0", default_branch.as_str()].contains(&branch) {
-                has_base = self.try_execute(&fetch(format!("refs/heads/{default_branch}"))?).await?;
-            }
-            if has_base {
-                self.execute(
-                    &git::git(&directory)?.argument("checkout")?.flag("-q")?.argument("FETCH_HEAD")?,
-                    "Checking out the branch tip",
-                )
-                .await?;
-            }
-            let absolute = format!("{directory}/{relative}");
-            let parent = std::path::Path::new(&absolute).parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            if !parent.is_dir() && tokio::fs::create_dir_all(&parent).await.is_err() {
-                return Err(Error::exception(format!("Failed to create directory for {filepath}"), 0));
-            }
-            let checkout = std::fs::canonicalize(&directory).ok();
-            let resolved = std::fs::canonicalize(&parent).ok();
-            let escapes = match (checkout, resolved) {
-                (Some(checkout), Some(resolved)) => {
-                    let root = format!("{}/", checkout.to_string_lossy());
-                    let inside = format!("{}/", resolved.to_string_lossy());
-                    !inside.starts_with(&root)
-                }
-                _ => true,
-            };
-            let is_link = std::fs::symlink_metadata(&absolute).map(|m| m.file_type().is_symlink()).unwrap_or(false);
-            if escapes || is_link {
-                return Err(Error::exception(format!("File path escapes the repository: {filepath}"), 0));
-            }
-            if tokio::fs::write(&absolute, content).await.is_err() {
-                return Err(Error::exception(format!("Failed to write {filepath}"), 0));
-            }
-            self.execute(
-                &git::git(&directory)?.argument("add")?.argument("--")?.argument(relative.as_str())?,
-                "Staging the file",
-            )
-            .await?;
-            self.execute(
-                &git::git(&directory)?
-                    .option("-c", "user.name=Utopia VCS")?
-                    .option("-c", "user.email=vcs@utopia.dev")?
-                    .argument("commit")?
-                    .flag("-q")?
-                    .option("-m", message)?,
-                "Committing the file",
-            )
-            .await?;
-            let hash = self
-                .execute(&git::git(&directory)?.argument("rev-parse")?.argument("HEAD")?, "Reading the commit hash")
-                .await?;
-            let hash = php::text(php_std::string::trim(&hash, b" \t\n\r\0\x0B"));
-            self.execute(
-                &git::git(&directory)?
-                    .argument("push")?
-                    .flag("-q")?
-                    .argument(remote.as_str())?
-                    .argument(format!("HEAD:refs/heads/{target}"))?,
-                "Pushing the commit",
-            )
-            .await?;
-            Ok(object([("path", s(&relative)), ("branch", s(&target)), ("commitHash", s(hash))]))
-        }
-        .await;
-        self.remove_directory(&directory).await?;
-        result
+        let fallback = (!["", "0", default_branch.as_str()].contains(&branch)).then_some(default_branch.as_str());
+        let remote = self.smart_http_remote(owner, repository_name).await?;
+        let client = smart_http::http_client_with_tls(self.is_self_signed());
+        let file = FileEntry {
+            path: relative.split('/').map(str::to_owned).collect(),
+            mode: 0o100644,
+            content: content.to_vec(),
+        };
+        let hash = smart_http::push_files(
+            &client,
+            &remote,
+            &target,
+            fallback,
+            "",
+            &[file],
+            message,
+            "Utopia VCS",
+            "vcs@utopia.dev",
+        )
+        .await?;
+        Ok(object([("path", s(&relative)), ("branch", s(&target)), ("commitHash", s(hash))]))
     }
 
-    /// Pushed over Git HTTPS: the remote has the objects, only the ref moves.
+    /// Pushed over Git Smart HTTP: the remote has the objects, only the ref moves.
     async fn create_branch(
         &self,
         owner: &str,
@@ -2389,42 +2346,10 @@ impl Git for Origin {
         new_branch: &str,
         old_branch: &str,
     ) -> Result<Value> {
-        let remote = self.authenticated_clone_url(owner, repository_name);
-        let directory = self.temporary_directory().await?;
-        let result = async {
-            self.execute(&git::git(&directory)?.argument("init")?.flag("-q")?, "Initializing the working repository")
-                .await?;
-            self.execute(
-                &git::git(&directory)?
-                    .argument("fetch")?
-                    .flag("-q")?
-                    .option("--depth", "1")?
-                    .argument(remote.as_str())?
-                    .argument(format!("refs/heads/{old_branch}"))?,
-                &format!("Fetching branch {old_branch}"),
-            )
-            .await?;
-            let sha = self
-                .execute(
-                    &git::git(&directory)?.argument("rev-parse")?.argument("FETCH_HEAD")?,
-                    "Reading the branch tip",
-                )
-                .await?;
-            let sha = php::text(php_std::string::trim(&sha, b" \t\n\r\0\x0B"));
-            self.execute(
-                &git::git(&directory)?
-                    .argument("push")?
-                    .flag("-q")?
-                    .argument(remote.as_str())?
-                    .argument(format!("FETCH_HEAD:refs/heads/{new_branch}"))?,
-                &format!("Creating branch {new_branch}"),
-            )
-            .await?;
-            Ok(object([("name", s(new_branch)), ("ref", s(format!("refs/heads/{new_branch}"))), ("sha", s(sha))]))
-        }
-        .await;
-        self.remove_directory(&directory).await?;
-        result
+        let remote = self.smart_http_remote(owner, repository_name).await?;
+        let client = smart_http::http_client_with_tls(self.is_self_signed());
+        let sha = smart_http::create_branch(&client, &remote, new_branch, old_branch).await?;
+        Ok(object([("name", s(new_branch)), ("ref", s(format!("refs/heads/{new_branch}"))), ("sha", s(sha))]))
     }
 
     async fn create_pull_request(
@@ -2439,7 +2364,7 @@ impl Git for Origin {
         let response = self
             .transport
             .call(
-                Call::post(format!("{}/pulls", Self::repository_path(owner, repository_name)))
+                Call::post(format!("{}/pulls", Self::repository_path(owner, repository_name)?))
                     .auth(self.bearer())
                     .params(object([("title", s(title)), ("head", s(head)), ("base", s(base)), ("body", s(body))])),
             )
@@ -2465,7 +2390,7 @@ impl Git for Origin {
         ))
     }
 
-    /// Pushed over Git HTTPS: annotated with a message, lightweight without.
+    /// Pushed over Git Smart HTTP: annotated with a message, lightweight without.
     async fn create_tag(
         &self,
         owner: &str,
@@ -2474,66 +2399,10 @@ impl Git for Origin {
         target: &str,
         message: &str,
     ) -> Result<Value> {
-        let remote = self.authenticated_clone_url(owner, repository_name);
-        let directory = self.temporary_directory().await?;
-        let result = async {
-            self.execute(&git::git(&directory)?.argument("init")?.flag("-q")?, "Initializing the working repository")
-                .await?;
-            let direct = git::git(&directory)?
-                .argument("fetch")?
-                .flag("-q")?
-                .option("--depth", "1")?
-                .argument(remote.as_str())?
-                .argument(target)?;
-            if !self.try_execute(&direct).await? {
-                self.execute(
-                    &git::git(&directory)?
-                        .argument("fetch")?
-                        .flag("-q")?
-                        .argument(remote.as_str())?
-                        .argument("refs/heads/*:refs/remotes/origin/*")?,
-                    &format!("Fetching commit {target}"),
-                )
-                .await?;
-            }
-            if php::filled(message) {
-                self.execute(
-                    &git::git(&directory)?
-                        .option("-c", "user.name=Utopia VCS")?
-                        .option("-c", "user.email=vcs@utopia.dev")?
-                        .argument("tag")?
-                        .flag("-a")?
-                        .argument(tag)?
-                        .option("-m", message)?
-                        .argument(target)?,
-                    &format!("Creating tag {tag}"),
-                )
-                .await?;
-                self.execute(
-                    &git::git(&directory)?
-                        .argument("push")?
-                        .flag("-q")?
-                        .argument(remote.as_str())?
-                        .argument(format!("refs/tags/{tag}"))?,
-                    &format!("Pushing tag {tag}"),
-                )
-                .await?;
-            } else {
-                self.execute(
-                    &git::git(&directory)?
-                        .argument("push")?
-                        .flag("-q")?
-                        .argument(remote.as_str())?
-                        .argument(format!("{target}:refs/tags/{tag}"))?,
-                    &format!("Pushing tag {tag}"),
-                )
-                .await?;
-            }
-            Ok(object([("name", s(tag)), ("sha", s(target)), ("message", s(message))]))
-        }
-        .await;
-        self.remove_directory(&directory).await?;
-        result
+        let remote = self.smart_http_remote(owner, repository_name).await?;
+        let client = smart_http::http_client_with_tls(self.is_self_signed());
+        smart_http::create_tag(&client, &remote, tag, target, message, "Utopia VCS", "vcs@utopia.dev").await?;
+        Ok(object([("name", s(tag)), ("sha", s(target)), ("message", s(message))]))
     }
 
     fn supports_repository_creation(&self) -> bool {
@@ -2548,7 +2417,7 @@ impl Git for Origin {
         false
     }
 
-    fn repository_clone_url(&self, owner: &str, repository_name: &str) -> Result<String> {
+    async fn repository_clone_url(&self, owner: &str, repository_name: &str) -> Result<String> {
         Ok(format!(
             "{}/{}/{}.git",
             self.git_endpoint,
@@ -2610,9 +2479,4 @@ impl Git for Origin {
 fn filled_value(value: &Value) -> bool {
     let text = php::string(value);
     !text.is_empty() && text != b"0"
-}
-
-#[allow(dead_code)]
-fn unused_path(value: &Value) -> Value {
-    path(value, &[])
 }

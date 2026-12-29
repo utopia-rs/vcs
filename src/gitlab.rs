@@ -5,13 +5,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use php_std::{Array, ArrayKey, Value};
 use utopia_cache::Cache;
-use utopia_console::Command;
 
 use crate::adapter::{Adapter, CheckRun, Git, VcsType, WebhookId, WebhookScope, unsupported};
 use crate::error::{Error, Result};
-use crate::git::{self, clone_command, normalize_repository_path};
+use crate::git::{self, encode_segment, normalize_repository_path};
 use crate::github::concat_if_both;
 use crate::php::{self, at, each, empty, object, or, path, s};
+use crate::smart_http::SmartHttpRemote;
 use crate::transport::{Call, Method, Response, Transport};
 
 /// The class PHP names in errors about this adapter's state.
@@ -28,7 +28,7 @@ const MERGE_REQUEST_ACTIONS: [(&str, &str); 5] =
 ///
 /// PHP: `Utopia\VCS\Adapter\Git\GitLab`.
 pub struct GitLab {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "every adapter takes the cache; this one has no token to keep")]
     cache: Arc<Cache>,
     transport: Transport,
     gitlab_url: String,
@@ -40,7 +40,7 @@ impl GitLab {
     pub fn new(cache: Arc<Cache>) -> Self {
         GitLab {
             cache,
-            transport: Transport::new("http://gitlab:80/api/v4"),
+            transport: Transport::new("gitlab", "http://gitlab:80/api/v4"),
             gitlab_url: "http://gitlab:80".into(),
             access_token: None,
         }
@@ -73,6 +73,40 @@ impl GitLab {
         self.call(Call::get(path)).await
     }
 
+    /// A user's permission on a repository, from their access level
+    /// including the one inherited from its groups: `admin` for maintainers
+    /// and owners, `write` for developers, `read` below that, and empty when
+    /// they are no member. The repository is named by its project id, as
+    /// hooks name its namespace by display name rather than by path.
+    ///
+    /// PHP: `getCollaboratorPermission()`.
+    pub async fn collaborator_permission(&self, repository_id: &str, user_id: &str) -> Result<String> {
+        let response = self
+            .get(format!(
+                "/projects/{}/members/all/{}",
+                encode_segment(repository_id, "Repository")?,
+                encode_segment(user_id, "User")?
+            ))
+            .await?;
+        if response.status == 404 {
+            return Ok(String::new());
+        }
+        if response.status >= 400 {
+            return Err(Error::exception(format!("Failed to get member: HTTP {}", response.status), response.status));
+        }
+        let level = match at(&php::array_or_empty(response.body), "access_level") {
+            Value::Int(level) => level,
+            _ => 0,
+        };
+        Ok(match level {
+            40.. => "admin",
+            30.. => "write",
+            1.. => "read",
+            _ => "",
+        }
+        .to_owned())
+    }
+
     /// Creates a public group and returns it as `"<id>:<path>"`.
     ///
     /// PHP: `createOrganization()`.
@@ -93,6 +127,12 @@ impl GitLab {
         let id = php::string(&or(response.at("id"), ""));
         let group = php::string(&or(response.at("path"), ""));
         Ok(php::text(&[id.as_bytes(), b":", group.as_bytes()].concat()))
+    }
+
+    /// Git Smart HTTP remote authenticated with the access token.
+    pub fn smart_http_remote(&self, owner: &str, repository_name: &str) -> Result<SmartHttpRemote> {
+        let url = format!("{}/{}/{repository_name}.git", self.gitlab_url, owner_path(owner));
+        Ok(SmartHttpRemote::basic_auth(url, "oauth2", self.token()?))
     }
 }
 
@@ -126,12 +166,18 @@ fn with_pushed_at(mut repository: Value) -> Value {
 
 /// A merge request in the shape every adapter reports pull requests in.
 fn pull_request_shape(mr: &Value) -> Value {
+    // From another project it is a fork's; unknown without both ids.
+    let external = match (at(mr, "source_project_id"), at(mr, "target_project_id")) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        (source, target) => Value::Bool(!php::identical(&source, &target)),
+    };
     object([
         ("number", or(at(mr, "iid"), Value::Int(0))),
         ("title", or(at(mr, "title"), "")),
         ("state", or(at(mr, "state"), "")),
         ("head", object([("ref", or(at(mr, "source_branch"), "")), ("sha", or(at(mr, "sha"), ""))])),
         ("base", object([("ref", or(at(mr, "target_branch"), ""))])),
+        ("external", external),
     ])
 }
 
@@ -191,6 +237,14 @@ impl Adapter for GitLab {
         "gitlab"
     }
 
+    fn set_self_signed(&mut self, self_signed: bool) {
+        self.transport.self_signed = self_signed;
+    }
+
+    fn is_self_signed(&self) -> bool {
+        self.transport.self_signed
+    }
+
     fn vcs_type(&self) -> VcsType {
         VcsType::Git
     }
@@ -236,7 +290,16 @@ impl Adapter for GitLab {
                 ));
             }
             let namespace = or(response.at("namespace"), Value::Array(Array::new()));
-            return php::return_string(or(at(&namespace, "path"), ""), &format!("{CLASS}::getOwnerName"));
+            // A subgroup's path is only its last segment; the API needs the full path.
+            let path = if matches!(namespace, Value::Array(_)) {
+                or(at(&namespace, "full_path"), or(at(&namespace, "path"), ""))
+            } else {
+                s("")
+            };
+            return Ok(match path {
+                Value::Str(path) => String::from_utf8_lossy(path.as_bytes()).into_owned(),
+                _ => String::new(),
+            });
         }
         let response = self.get("/user").await?;
         if response.status >= 400 {
@@ -254,9 +317,11 @@ impl Adapter for GitLab {
 
     async fn search_repositories(&self, owner: &str, page: i64, per_page: i64, search: &str) -> Result<Value> {
         let owner_path = owner_path(owner);
+        let empty_result = || object([("items", Value::Array(Array::new())), ("total", Value::Int(0))]);
+        let Ok(group) = encode_segment(owner_path, "Owner") else { return Ok(empty_result()) };
         let search_query = if php::filled(search) { format!("&search={}", enc(search)) } else { String::new() };
         let mut response =
-            self.get(format!("/groups/{owner_path}/projects?page={page}&per_page={per_page}{search_query}")).await?;
+            self.get(format!("/groups/{group}/projects?page={page}&per_page={per_page}{search_query}")).await?;
 
         // No group by that name: the user's own projects, filtered to the owner below.
         let filter = response.status == 404;
@@ -264,7 +329,6 @@ impl Adapter for GitLab {
             response =
                 self.get(format!("/projects?membership=true&page={page}&per_page={per_page}{search_query}")).await?;
         }
-        let empty_result = || object([("items", Value::Array(Array::new())), ("total", Value::Int(0))]);
         if response.status >= 400 {
             return Ok(empty_result());
         }
@@ -386,7 +450,7 @@ impl Adapter for GitLab {
             if !matches!(response.at("patch_id_sha"), Value::Null) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            utopia_async::sleep(std::time::Duration::from_secs(1)).await;
         }
 
         let mut files = Vec::new();
@@ -439,8 +503,14 @@ impl Adapter for GitLab {
 
     async fn comment(&self, owner: &str, repository_name: &str, comment_id: &str) -> Result<String> {
         let Some((mr, note)) = comment_id.split_once(':') else { return Ok(String::new()) };
-        let response =
-            self.get(format!("/projects/{}/merge_requests/{mr}/notes/{note}", project(owner, repository_name))).await?;
+        let response = self
+            .get(format!(
+                "/projects/{}/merge_requests/{}/notes/{}",
+                project(owner, repository_name),
+                encode_segment(mr, "Comment")?,
+                encode_segment(note, "Comment")?
+            ))
+            .await?;
         php::return_string(or(response.at("body"), ""), &format!("{CLASS}::getComment"))
     }
 
@@ -458,7 +528,12 @@ impl Adapter for GitLab {
             .call(
                 Call::new(
                     Method::Put,
-                    format!("/projects/{}/merge_requests/{mr}/notes/{note}", project(owner, repository_name)),
+                    format!(
+                        "/projects/{}/merge_requests/{}/notes/{}",
+                        project(owner, repository_name),
+                        encode_segment(mr, "Comment")?,
+                        encode_segment(note, "Comment")?
+                    ),
                 )
                 .params(object([("body", s(comment))])),
             )
@@ -470,23 +545,6 @@ impl Adapter for GitLab {
             ));
         }
         Ok(comment_id.to_owned())
-    }
-
-    fn clone_command(
-        &self,
-        owner: &str,
-        repository_name: &str,
-        version: &str,
-        version_type: &str,
-        directory: &str,
-        root_directory: &str,
-    ) -> Result<Command> {
-        let base = match &self.access_token {
-            Some(token) if php::filled(token) => self.gitlab_url.replace("://", &format!("://oauth2:{}@", enc(token))),
-            _ => self.gitlab_url.clone(),
-        };
-        let clone_url = format!("{base}/{}/{repository_name}.git", owner_path(owner));
-        clone_command(&clone_url, version, version_type, directory, root_directory)
     }
 
     /// GitLab sends the configured secret token back as it is, so the
@@ -513,12 +571,13 @@ impl Adapter for GitLab {
                     }
                 }
                 if empty(&latest) && !empty(&commits) {
-                    let list = php::expect_array(&commits, "array_key_last", "#1 ($array)")?;
+                    let list = php::expect_array(&commits, "array_last", "#1 ($array)")?;
                     latest = list.values().last().cloned().unwrap_or(Value::Null);
                 }
 
+                let (owner, repository_name) = project_path(&project);
                 let repository_url = or(at(&project, "web_url"), "");
-                let branch = php::str_replace("refs/heads/", "", &or(at(&payload, "ref"), ""));
+                let branch = crate::github::push_branch(&at(&payload, "ref"));
                 let branch_url = concat_if_both(&repository_url, "/-/tree/", &branch);
 
                 let mut affected: Array = Array::new();
@@ -539,11 +598,11 @@ impl Adapter for GitLab {
                     ("branch", branch),
                     ("branchUrl", branch_url),
                     ("repositoryId", Value::Str(php::string(&or(at(&project, "id"), "")))),
-                    ("repositoryName", or(at(&project, "name"), "")),
+                    ("repositoryName", repository_name),
                     ("repositoryUrl", repository_url),
                     ("installationId", s("")),
                     ("commitHash", checkout_sha),
-                    ("owner", or(at(&project, "namespace"), "")),
+                    ("owner", owner),
                     ("authorUrl", s("")),
                     ("authorAvatarUrl", or(at(&payload, "user_avatar"), "")),
                     ("headCommitAuthorName", or(path(&latest, &["author", "name"]), "")),
@@ -559,6 +618,7 @@ impl Adapter for GitLab {
             "Merge Request Hook" => {
                 let project = or(at(&payload, "project"), Value::Array(Array::new()));
                 let mr = or(at(&payload, "object_attributes"), Value::Array(Array::new()));
+                let (owner, repository_name) = project_path(&project);
                 let repository_url = or(at(&project, "web_url"), "");
                 let branch = or(at(&mr, "source_branch"), "");
                 let branch_url = concat_if_both(&repository_url, "/-/tree/", &branch);
@@ -580,19 +640,27 @@ impl Adapter for GitLab {
                     ("branch", branch),
                     ("branchUrl", branch_url),
                     ("repositoryId", Value::Str(php::string(&or(at(&project, "id"), "")))),
-                    ("repositoryName", or(at(&project, "name"), "")),
+                    ("repositoryName", repository_name),
                     ("repositoryUrl", repository_url),
                     ("installationId", s("")),
                     ("commitHash", or(path(&mr, &["last_commit", "id"]), "")),
-                    ("owner", or(at(&project, "namespace"), "")),
+                    ("owner", owner),
                     ("authorUrl", s("")),
                     ("authorAvatarUrl", or(path(&payload, &["user", "avatar_url"]), "")),
                     ("headCommitUrl", or(path(&mr, &["last_commit", "url"]), "")),
                     ("external", Value::Bool(external)),
                     ("pullRequestNumber", or(at(&mr, "iid"), "")),
+                    (
+                        "pullRequestAuthor",
+                        pull_request_author_of(
+                            &payload,
+                            &if php::is_array(&mr) { at(&mr, "author_id") } else { Value::Null },
+                        ),
+                    ),
                     ("action", s(action)),
                 ])])
             }
+            "Note Hook" => Ok(comment_events(&payload)),
             _ => Ok(Vec::new()),
         }
     }
@@ -630,7 +698,7 @@ impl Adapter for GitLab {
     }
 
     async fn repository_name(&self, repository_id: &str) -> Result<String> {
-        let response = self.get(format!("/projects/{repository_id}")).await?;
+        let response = self.get(format!("/projects/{}", encode_segment(repository_id, "Repository")?)).await?;
         if response.status >= 400 {
             return Err(Error::exception(format!("Repository {repository_id} not found"), 0));
         }
@@ -675,8 +743,12 @@ impl Adapter for GitLab {
         }
         let response = self
             .call(
-                Call::post(format!("/projects/{}/statuses/{}", project(owner, repository_name), enc(sha)))
-                    .params(payload),
+                Call::post(format!(
+                    "/projects/{}/statuses/{}",
+                    project(owner, repository_name),
+                    encode_segment(sha, "Reference")?
+                ))
+                .params(payload),
             )
             .await?;
         if response.status >= 400 {
@@ -807,7 +879,7 @@ impl Adapter for GitLab {
             .get(format!(
                 "/projects/{}/repository/files/{}?ref={}",
                 project(owner, repository_name),
-                enc(&normalize_repository_path(path)),
+                encode_segment(&normalize_repository_path(path), "File")?,
                 enc(reference)
             ))
             .await?;
@@ -831,7 +903,11 @@ impl Adapter for GitLab {
 
     async fn commit(&self, owner: &str, repository_name: &str, commit_hash: &str) -> Result<Value> {
         let response = self
-            .get(format!("/projects/{}/repository/commits/{}", project(owner, repository_name), enc(commit_hash)))
+            .get(format!(
+                "/projects/{}/repository/commits/{}",
+                project(owner, repository_name),
+                encode_segment(commit_hash, "Reference")?
+            ))
             .await?;
         if response.status >= 400 {
             return Err(Error::exception("Commit not found or inaccessible", 0));
@@ -847,6 +923,9 @@ impl Adapter for GitLab {
                 enc(branch)
             ))
             .await?;
+        if response.status == 404 {
+            return Err(Error::RepositoryNotFound(format!("Branch not found: {branch}")));
+        }
         if response.status >= 400 {
             return Err(Error::exception(
                 format!("Failed to get latest commit: HTTP {}", response.status),
@@ -860,6 +939,8 @@ impl Adapter for GitLab {
         Ok(commit_shape(&first))
     }
 
+    /// The archive URL (the access token travels as a header, see
+    /// [`Git::repository_presigned_url_headers`]).
     async fn repository_presigned_url(
         &self,
         owner: &str,
@@ -877,15 +958,13 @@ impl Adapter for GitLab {
                 ));
             }
         };
-        let token = self.token()?;
         let mut url = format!(
-            "{}/projects/{}/repository/archive.{extension}?access_token={}",
+            "{}/projects/{}/repository/archive.{extension}",
             self.transport.endpoint,
-            project(owner, repository_name),
-            enc(token)
+            project(owner, repository_name)
         );
         if php::filled(reference) {
-            url.push_str(&format!("&sha={}", enc(reference)));
+            url.push_str(&format!("?sha={}", enc(reference)));
         }
         Ok(url)
     }
@@ -893,6 +972,14 @@ impl Adapter for GitLab {
 
 #[async_trait]
 impl Git for GitLab {
+    /// The access token, as a header: the archive URL carries no credential.
+    fn repository_presigned_url_headers(&self) -> Vec<(String, String)> {
+        match self.token() {
+            Ok(token) => vec![("Authorization".into(), format!("Bearer {token}"))],
+            Err(_) => Vec::new(),
+        }
+    }
+
     async fn create_file(
         &self,
         owner: &str,
@@ -912,8 +999,12 @@ impl Git for GitLab {
         ]);
         let response = self
             .call(
-                Call::post(format!("/projects/{}/repository/files/{}", project(owner, repository_name), enc(filepath)))
-                    .params(payload),
+                Call::post(format!(
+                    "/projects/{}/repository/files/{}",
+                    project(owner, repository_name),
+                    encode_segment(filepath, "File")?
+                ))
+                .params(payload),
             )
             .await?;
         if response.status >= 400 {
@@ -973,6 +1064,10 @@ impl Git for GitLab {
         Ok(or(response.body, Value::Array(Array::new())))
     }
 
+    fn default_webhook_events(&self) -> &'static [&'static str] {
+        &["push", "pull_request", "comment"]
+    }
+
     async fn create_webhook(
         &self,
         owner: &str,
@@ -988,6 +1083,7 @@ impl Git for GitLab {
                 ("enable_ssl_verification", Value::Bool(false)),
                 ("push_events", Value::Bool(events.iter().any(|e| loose_is(e, "push")))),
                 ("merge_requests_events", Value::Bool(events.iter().any(|e| loose_is(e, "pull_request")))),
+                ("note_events", Value::Bool(events.iter().any(|e| loose_is(e, "comment")))),
             ])))
             .await?;
         if response.status >= 400 {
@@ -1072,7 +1168,7 @@ impl Git for GitLab {
             .get(format!(
                 "/projects/{}/repository/commits/{}/statuses",
                 project(owner, repository_name),
-                enc(commit_hash)
+                encode_segment(commit_hash, "Reference")?
             ))
             .await?;
         if response.status >= 400 {
@@ -1097,4 +1193,81 @@ impl Git for GitLab {
 /// compare as numbers).
 fn loose_is(event: &str, name: &str) -> bool {
     s(event).loose_eq(&s(name))
+}
+
+/// A merge request's author, which a hook names by id only: known when the
+/// user who triggered the hook is the author, empty otherwise.
+fn pull_request_author_of(payload: &Value, author_id: &Value) -> Value {
+    let user = php::array_or_empty(at(payload, "user"));
+    let user_id = php::scalar_string(&at(&user, "id"));
+    if php::is_str(&user_id, "") || !php::identical(&user_id, &php::scalar_string(author_id)) {
+        return s("");
+    }
+    php::string_or_empty(at(&user, "username"))
+}
+
+/// A comment created on a merge request, in the shape GitHub's comment
+/// events are reported in. A note on a diff opens or continues a discussion
+/// on a line, a `review` comment whose thread is that discussion; GitLab does
+/// not say which note opened it, so every diff note names the discussion as
+/// the one it replies to. Any other note is an `issue` comment on the
+/// conversation. Comments on commits, issues and snippets, system notes and
+/// edits are left out.
+fn comment_events(payload: &Value) -> Vec<Value> {
+    let note = php::array_or_empty(at(payload, "object_attributes"));
+    let merge_request = php::array_or_empty(at(payload, "merge_request"));
+    let project = php::array_or_empty(at(payload, "project"));
+    let user = php::array_or_empty(at(payload, "user"));
+
+    if !php::is_str(&or(at(&note, "noteable_type"), ""), "MergeRequest")
+        || php::identical(&or(at(&note, "system"), false), &Value::Bool(true))
+    {
+        return Vec::new();
+    }
+    // Older GitLab releases send no action; a note they report is a new one.
+    if !php::is_str(&or(at(&note, "action"), "create"), "create") {
+        return Vec::new();
+    }
+
+    let is_review = php::is_str(&at(&note, "type"), "DiffNote");
+    let discussion_id = php::scalar_string(&at(&note, "discussion_id"));
+    let (owner, repository_name) = project_path(&project);
+    vec![object([
+        ("repositoryId", php::scalar_string(&at(&project, "id"))),
+        ("repositoryName", repository_name),
+        ("repositoryUrl", or(at(&project, "web_url"), "")),
+        ("owner", owner),
+        ("installationId", s("")),
+        ("pullRequestNumber", php::numeric_int(&at(&merge_request, "iid"))),
+        ("pullRequestAuthor", pull_request_author_of(payload, &at(&merge_request, "author_id"))),
+        ("action", s("created")),
+        ("commentId", php::scalar_string(&at(&note, "id"))),
+        ("commentKind", s(if is_review { "review" } else { "issue" })),
+        ("commentThreadId", if is_review { discussion_id.clone() } else { s("") }),
+        ("commentReplyToId", if is_review { discussion_id } else { s("") }),
+        ("commentBody", php::string_or_empty(at(&note, "note"))),
+        ("commentUrl", php::string_or_empty(at(&note, "url"))),
+        ("commentAuthor", or(at(&user, "username"), "")),
+        ("commentAuthorId", php::scalar_string(&at(&user, "id"))),
+        // GitLab's bot users (project and group access tokens) are members like anyone else.
+        ("commentAuthorType", s("User")),
+    ])]
+}
+
+/// A webhook project's owner and repository paths (`getProjectPath()`): its
+/// `namespace` and `name` are display names ("Jane Doe", "My App") the API
+/// cannot address, while `path_with_namespace` holds the paths it takes,
+/// with the full group path for projects in subgroups.
+fn project_path(project: &Value) -> (Value, Value) {
+    if !matches!(project, Value::Array(_)) {
+        return (s(""), s(""));
+    }
+    if let Value::Str(path) = at(project, "path_with_namespace") {
+        let bytes = path.as_bytes();
+        if let Some(separator) = bytes.iter().rposition(|b| *b == b'/') {
+            return (s(&bytes[..separator]), s(&bytes[separator + 1..]));
+        }
+    }
+    let string = |v: Value| if matches!(v, Value::Str(_)) { v } else { s("") };
+    (string(or(at(project, "namespace"), "")), string(or(at(project, "name"), "")))
 }

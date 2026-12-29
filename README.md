@@ -5,7 +5,7 @@
 
 [![Discord](https://img.shields.io/discord/564160730845151244?label=discord)](https://discord.gg/GSeTUeA)
 
-Version control system adapters: GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket and Origin: repositories, branches, tags, files, commits, pull requests, comments, statuses and check runs, webhook parsing and signature validation, app installation tokens, and shallow sparse clone commands.
+Version control system adapters: GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket, Origin and Entire: repositories, branches, tags, files, commits, pull requests, comments, statuses and check runs, webhook parsing and signature validation, app installation tokens, and pure-Rust Git Smart HTTP writes.
 
 This library is maintained by the [Appwrite team](https://appwrite.io).
 
@@ -18,7 +18,7 @@ utopia-vcs = { git = "https://github.com/utopia-rs/vcs" }
 
 # Getting started
 
-`utopia-vcs` talks to Git providers (GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket and Origin) through one contract: the `Adapter` and `Git` traits. An adapter reads and writes repositories, branches, files, commits, pull requests, comments, statuses and check runs; parses the provider's webhook deliveries into events and checks their signatures; and builds the shell command that clones one version of a repository. Payload-shaped results are `php_std::Value` arrays, key for key what the PHP library returns.
+`utopia-vcs` talks to Git providers (GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket, Origin and Entire) through one contract: the `Adapter` and `Git` traits. An adapter reads and writes repositories, branches, files, commits, pull requests, comments, statuses and check runs over provider REST APIs and pure-Rust Git Smart HTTP, and parses webhook deliveries into events and checks their signatures. Payload-shaped results are `php_std::Value` arrays, key for key what the PHP library returns.
 
 ## Read a webhook delivery
 
@@ -44,21 +44,22 @@ let event = php_std::json::encode(&events[0], php_std::json::Flags::NONE, 512).u
 assert!(event.contains(r#""branch":"main""#));
 ```
 
-## Build a clone command
+## Push files over pure-Rust Git Smart HTTP
 
-The command checks out one branch, tag (or tag glob) or commit, shallow and sparse: only `rootDirectory` lands on disk. It runs in a shell; every argument is quoted.
+Write files, create branches, or tag commits directly over Git Smart HTTP without spawning a `git` subprocess:
 
 ```rust
-use std::sync::Arc;
-use utopia_cache::{Cache, None as NoCache};
-use utopia_vcs::{clone_type, Adapter, Gitea};
+use utopia_vcs::smart_http::{FileEntry, SmartHttpRemote, http_client, push_files};
 
-let mut gitea = Gitea::new(Arc::new(Cache::from_dyn(Arc::new(NoCache))));
-gitea.set_endpoint("https://gitea.example.com");
-gitea.initialize("", "", None, Some("token"), None).await?;
-
-let command = gitea.clone_command("acme", "website", "v1.*", clone_type::TAG, "/tmp/build", "apps/web")?;
-println!("{command}");
+let client = http_client();
+let remote = SmartHttpRemote::basic_auth("https://gitea.example.com/acme/website.git", "acme", "token");
+let file = FileEntry {
+    path: vec!["apps".into(), "web".into(), "README.md".into()],
+    mode: 0o100644,
+    content: b"hello\n".to_vec(),
+};
+let sha = push_files(&client, &remote, "main", None, "", &[file], "Initial commit", "Appwrite", "bot@appwrite.io").await?;
+println!("{sha}");
 ```
 
 ## Authenticate a GitHub App
@@ -95,6 +96,18 @@ done.conclusion = "success".into();
 done.title = "Build".into();
 done.summary = "Deployed".into();
 let id = php_std::json::encode(&created, php_std::json::Flags::NONE, 512).unwrap_or_default();
+```
+
+## Contributing
+
+Development happens in [appwrite/appwrite](https://github.com/appwrite/appwrite), where this crate lives at [`crates/utopia/vcs`](https://github.com/appwrite/appwrite/tree/main/crates/utopia/vcs). Run these commands from a checkout of it. The [contributing guide](https://utopia-docs.appwrite.network/contributing) covers each step.
+
+### Test
+
+```bash
+cargo test -p utopia-vcs
+cargo clippy -p utopia-vcs --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
 ## License

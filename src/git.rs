@@ -1,122 +1,10 @@
-//! What every Git adapter shares: the clone command, path normalization and
+//! What every Git adapter shares: path normalization, path confinement, and
 //! tag glob matching.
 
 use php_std::Value;
-use utopia_console::Command;
 
-use crate::adapter::clone_type;
 use crate::error::{Error, Result};
 use crate::php;
-
-/// Resolves a tag glob the way GitHub and Origin used to: the last tag `git
-/// ls-remote --tags` lists for the pattern (`--refs` omits the peeled `^{}`
-/// line of an annotated tag). The directory and pattern arrive as `$1` and
-/// `$2`.
-const TAG_GLOB_CHECKOUT: &str = r#"refs=$(git -C "$1" ls-remote --refs --tags origin -- "$2") || exit
-line=$(printf '%s\n' "$refs" | tail -n 1)
-tag=${line#*refs/tags/}
-if [ -z "$tag" ]; then
-    printf 'fatal: no tag matching %s\n' "$2" >&2
-    exit 1
-fi
-git -C "$1" fetch --depth=1 origin "refs/tags/$tag" && git -C "$1" checkout FETCH_HEAD"#;
-
-/// The branch checkout: pull the branch when the remote has it, create it
-/// locally otherwise.
-const BRANCH_CHECKOUT: &str = r#"if git -C "$1" ls-remote --exit-code --heads origin "$2"; then git -C "$1" pull --depth=1 origin "$2" && git -C "$1" checkout "$2"; else git -C "$1" checkout -b "$2"; fi"#;
-
-/// `git -C <directory>`.
-pub(crate) fn git(directory: &str) -> Result<Command> {
-    Ok(Command::new("git")?.option("-C", directory)?)
-}
-
-/// A sparse, shallow clone of one ref into `directory`, checking out only
-/// `root_directory`. Every value reaches git as its own argument; the shell
-/// scripts are constant and read their values from positional parameters.
-///
-/// PHP: `Git::cloneCommand()` (protected there: each adapter passes its own
-/// clone URL; Rust exposes it for any URL, such as a `file://` one).
-pub fn clone_command(
-    clone_url: &str,
-    version: &str,
-    version_type: &str,
-    directory: &str,
-    root_directory: &str,
-) -> Result<Command> {
-    let mut root_directory = normalize_repository_path(root_directory);
-    if root_directory.is_empty() {
-        root_directory = "*".to_owned();
-    }
-
-    // A leading dash would reach git as an option instead of a ref; a tag
-    // travels as refs/tags/<name>, so any name is safe there.
-    if version_type != clone_type::TAG && version.starts_with('-') {
-        return Err(Error::InvalidArgument(format!("Invalid clone version: {version}")));
-    }
-
-    let checkout = match version_type {
-        clone_type::BRANCH => Command::new("sh")?
-            .flag("-c")?
-            .argument(BRANCH_CHECKOUT)?
-            .argument("sh")?
-            .argument(directory)?
-            .argument(version)?,
-        clone_type::COMMIT => Command::and(vec![
-            git(directory)?.argument("fetch")?.option("--depth", "1")?.argument("origin")?.argument(version)?,
-            git(directory)?.argument("checkout")?.argument(version)?,
-        ])?,
-        clone_type::TAG => tag_checkout(directory, version)?,
-        other => return Err(Error::exception(format!("Unsupported clone type: {other}"), 0)),
-    };
-
-    Ok(Command::and(vec![
-        Command::new("mkdir")?.flag("-p")?.argument(directory)?,
-        Command::new("git")?.argument("config")?.flag("--global")?.argument("init.defaultBranch")?.argument("main")?,
-        git(directory)?.argument("init")?,
-        git(directory)?.argument("remote")?.argument("add")?.argument("origin")?.argument(clone_url)?,
-        git(directory)?.argument("config")?.argument("core.sparseCheckout")?.argument("true")?,
-        Command::append_stdout(
-            Command::new("printf")?.argument("%s\\n")?.argument(root_directory)?,
-            format!("{directory}/.git/info/sparse-checkout"),
-        )?,
-        // Disable fetching of refs we don't need
-        git(directory)?
-            .argument("config")?
-            .flag("--add")?
-            .argument("remote.origin.fetch")?
-            .argument("+refs/heads/*:refs/remotes/origin/*")?,
-        // Disable fetching of tags
-        git(directory)?.argument("config")?.argument("remote.origin.tagopt")?.argument("--no-tags")?,
-        checkout,
-    ])?)
-}
-
-/// Checks out a tag: a glob resolves to one tag; an exact name is fetched as
-/// `refs/tags/<name>`, so a leading dash stays part of the name.
-fn tag_checkout(directory: &str, version: &str) -> Result<Command> {
-    if !is_tag_glob(version) {
-        return Ok(Command::and(vec![
-            git(directory)?
-                .argument("fetch")?
-                .option("--depth", "1")?
-                .argument("origin")?
-                .argument(format!("refs/tags/{version}"))?,
-            git(directory)?.argument("checkout")?.argument("FETCH_HEAD")?,
-        ])?);
-    }
-    Ok(Command::new("sh")?
-        .flag("-c")?
-        .argument(TAG_GLOB_CHECKOUT)?
-        .argument("sh")?
-        .argument(directory)?
-        .argument(version)?)
-}
-
-/// Whether a version is a ref glob: `*`, `?` and `[` cannot appear in a tag
-/// name, and they are what `git ls-remote` matches on.
-fn is_tag_glob(version: &str) -> bool {
-    version.contains('*') || version.contains('?') || version.contains('[')
-}
 
 /// The plain path the sentinels a caller may pass (`''`, `.`, `./`,
 /// `src//`) stand for: segments that are empty or `.` are dropped.
@@ -152,4 +40,79 @@ pub(crate) fn match_glob(names: Vec<Value>, pattern: &str) -> Result<Vec<Value>>
         }
     }
     Ok(kept)
+}
+
+/// The repository path a caller-supplied file path names, normalized
+/// lexically. Rejects a path that climbs out of the repository through `..`
+/// segments, or that reaches into `.git`.
+///
+/// PHP: `Git::confinedPath()`.
+pub(crate) fn confined_path(filepath: &str) -> Result<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    let replaced = filepath.replace('\\', "/");
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                if segments.pop().is_none() {
+                    return Err(Error::exception(format!("File path escapes the repository: {filepath}"), 0));
+                }
+            }
+            other if other.eq_ignore_ascii_case(".git") => {
+                return Err(Error::exception(format!("File path names repository metadata: {filepath}"), 0));
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        return Err(Error::exception(format!("File path names no file: {filepath}"), 0));
+    }
+    Ok(segments.join("/"))
+}
+
+/// Whether a value can stand for something of its own in a request path.
+///
+/// PHP: `Git::isPathSegment()`.
+pub(crate) fn is_path_segment(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+}
+
+/// A value as a single segment of a request path. `what` names it when it cannot be one.
+///
+/// PHP: `Git::encodeRepositoryId()`.
+pub(crate) fn encode_segment(value: &str, what: &str) -> Result<String> {
+    if !is_path_segment(value) {
+        return Err(Error::RepositoryNotFound(format!("{what} not found")));
+    }
+    Ok(php::rawurlencode(value))
+}
+
+/// `<owner>/<repository>` for a request path, each an own segment.
+pub(crate) fn encode_repository(owner: &str, repository_name: &str) -> Result<String> {
+    Ok(format!("{}/{}", encode_segment(owner, "Repository")?, encode_segment(repository_name, "Repository")?))
+}
+
+/// A branch, tag or commit for a request path. The slashes of a nested name stay.
+///
+/// PHP: `Git::encodeReference()`.
+pub(crate) fn encode_reference(reference: &str) -> Result<String> {
+    if reference.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err(Error::RepositoryNotFound("Reference not found".into()));
+    }
+    Ok(encode_segments(reference))
+}
+
+/// A file or directory for a request path, each segment encoded.
+///
+/// PHP: `Git::encodeRepositoryPath()`.
+pub(crate) fn encode_repository_path(path: &str) -> Result<String> {
+    let path = normalize_repository_path(path);
+    if path.split('/').any(|segment| segment == "..") {
+        return Err(Error::file_not_found());
+    }
+    Ok(encode_segments(&path))
+}
+
+fn encode_segments(path: &str) -> String {
+    path.split('/').map(php::rawurlencode).collect::<Vec<_>>().join("/")
 }
