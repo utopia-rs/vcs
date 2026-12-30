@@ -114,15 +114,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "blake2"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -140,22 +131,6 @@ dependencies = [
  "hybrid-array",
  "zeroize",
 ]
-
-[[package]]
-name = "blowfish"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
-dependencies = [
- "byteorder",
- "cipher",
-]
-
-[[package]]
-name = "byteorder"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -180,16 +155,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common 0.1.7",
- "inout",
-]
 
 [[package]]
 name = "cmake"
@@ -559,15 +524,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gost94"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f960e0ba8eb5e47a7d45097dc4159b5ef63d82e62dc85894bfcfd8e6b85526c"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -824,15 +780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -846,15 +793,6 @@ checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
-]
-
-[[package]]
-name = "keccak"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
-dependencies = [
- "cpufeatures 0.2.17",
 ]
 
 [[package]]
@@ -880,25 +818,6 @@ name = "lru"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
-
-[[package]]
-name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "md2"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f4f0f3ed25ff4f8d8d102288d92f900efc202661c884cf67dfe4f0d07c43d1f"
-dependencies = [
- "digest 0.10.7",
-]
 
 [[package]]
 name = "memchr"
@@ -1094,15 +1013,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ripemd"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1142,8 +1052,8 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -1165,6 +1075,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted 0.9.0",
@@ -1274,16 +1185,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "sha3"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
-dependencies = [
- "digest 0.10.7",
- "keccak",
 ]
 
 [[package]]
@@ -1535,12 +1436,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
-
-[[package]]
 name = "untrusted"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1581,9 +1476,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utopia-async"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e8a219bd8573b2e41157dee4229a16e6e3e36d211fe3afae6d6a769a0f29cdd"
+checksum = "e788dff9a27dc51a80eef2dfbb27735dbc0927086707b9aa4f7b2e5b9191447c"
 dependencies = [
  "futures-util",
  "http",
@@ -1599,9 +1494,9 @@ dependencies = [
 
 [[package]]
 name = "utopia-async-macros"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc855aa468fdf1ed8c98c13edb4e1b3697fce72bce0e944cea979d34fefbb10e"
+checksum = "ee616f10cf8b25db7d145fbc410a130f4a13ae1c0918598d4792e529251a1ecb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1610,9 +1505,9 @@ dependencies = [
 
 [[package]]
 name = "utopia-cache"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b854c2f007895afd3fbc0e7852426ab4bde5e5f1978fc8b1b4818620920a6174"
+checksum = "068f12fa18b1933333c134070d0599c43bae77b366daeccdc7a36f71c36e2465"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1631,6 +1526,7 @@ dependencies = [
  "tracing",
  "utopia-async",
  "utopia-circuit-breaker",
+ "utopia-dsn",
  "utopia-php-std",
  "utopia-pools",
  "utopia-telemetry",
@@ -1638,10 +1534,11 @@ dependencies = [
 
 [[package]]
 name = "utopia-circuit-breaker"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "729672c8222723529e4f45bddc8498c03bafef54dd0a533e99623e7425960930"
+checksum = "b3fa8a9e6b14446185a12fef934673287818adba8d645658d69b714ca7e2d9b7"
 dependencies = [
+ "event-listener",
  "hex",
  "sha1",
  "thiserror",
@@ -1651,9 +1548,9 @@ dependencies = [
 
 [[package]]
 name = "utopia-client"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cc82a1d928f6c96842e30f5efeb872e7c59b32121bf597e31b4f72e281a53ac"
+checksum = "2b3cf5dd4ad0d5fbf67702eb81ae0e8c1337f72177cbeadcd1d3e50042b868be"
 dependencies = [
  "base64",
  "bytes",
@@ -1672,41 +1569,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "utopia-dsn"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70ef22776bd01f3f5b6b45da7195cd1df02ef71cdd50231600b9dedbb2e5589b"
+dependencies = [
+ "thiserror",
+ "utopia-php-std",
+]
+
+[[package]]
 name = "utopia-php-std"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "245e32095ffffd93ed9914412d8e37a6af257026fa83ec78624ec76346c6bffc"
 dependencies = [
- "blake2",
- "blowfish",
  "bytes",
- "cc",
  "foldhash",
  "getrandom 0.3.4",
- "gost94",
  "hashbrown",
  "indexmap",
- "md-5",
- "md2",
- "ripemd",
  "rustix",
  "ryu",
  "serde",
  "serde_json",
- "sha1",
- "sha2 0.10.9",
- "sha3",
- "unsafe-libyaml",
- "whirlpool",
- "xxhash-rust",
- "zeroize",
 ]
 
 [[package]]
 name = "utopia-pools"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a9e682c3c60f05cc4ec7b113ee1acfcfc08bffa776cd02da8a5a7ad8f866380"
+checksum = "87c2390a327f74dc4994c7ffcd9edcfe2763674b2e92bdc224867d0433ff1d2d"
 dependencies = [
  "thiserror",
  "utopia-async",
@@ -1716,9 +1609,9 @@ dependencies = [
 
 [[package]]
 name = "utopia-span"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a257e5901f600df5bfa3d99ed820077137804203ff42f13700bbaf09ebf26a42"
+checksum = "b4c128d8ef4810c39ae3c5e050748bd6a89d34c4e1763d6a5fea5b8e025a9cf7"
 dependencies = [
  "getrandom 0.3.4",
  "thiserror",
@@ -1728,9 +1621,9 @@ dependencies = [
 
 [[package]]
 name = "utopia-telemetry"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae820979999b8ec874cc3ce266e6a46e2be01fc7962fae3c8887cf58950417e1"
+checksum = "172226a6c92c4ba518a1cb54ab483b2da0d9744018a5486c6382dc2c669faba5"
 dependencies = [
  "thiserror",
  "utopia-php-std",
@@ -1738,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "utopia-vcs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1801,15 +1694,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "whirlpool"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1ae50671d985c15b3214c7d969b8b520759fb3c8682444bec15ef775335a05c"
-dependencies = [
- "digest 0.10.7",
 ]
 
 [[package]]

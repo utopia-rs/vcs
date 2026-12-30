@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "utopia-vcs"
-version = "0.1.0"
+version = "0.2.0"
 build = false
 publish = true
 autolib = false
@@ -23,7 +23,7 @@ autotests = false
 autobenches = false
 description = "Version control system adapters: GitHub, GitLab, Gitea, Forgejo, Gogs, Bitbucket, Origin and Entire: repositories, branches, tags, files, commits, pull requests, comments, statuses and check runs, webhook parsing and signature validation, app installation tokens, and pure-Rust Git Smart HTTP writes."
 readme = "README.md"
-license = "BSD-3-Clause"
+license = "MIT"
 repository = "https://github.com/utopia-rs/vcs"
 
 [package.metadata.utopia]
@@ -115,13 +115,13 @@ version = "2"
 version = "0.1"
 
 [dependencies.utopia-async]
-version = "0.1.1"
+version = "0.1.2"
 
 [dependencies.utopia-cache]
-version = "0.1.0"
+version = "0.2.0"
 
 [dependencies.utopia-client]
-version = "0.1.1"
+version = "0.1.2"
 
 [dev-dependencies.http-body-util]
 version = "0.1"
